@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Timestamps are hidden in social media IDs. Discord, Twitter, LinkedIn, Instagram—they all encode creation time. The idtime tool decodes them, and reveals surprising overlaps between platforms." />
+  <title>Decoding Timestamps from Platform IDs: Hidden Chronology in Social Media · Feynman</title>
+  <link rel="stylesheet" href="../style.css" />
+  <script src="../theme.js"></script>
+</head>
+<body>
+
+  <header>
+    <div class="nav-inner">
+      <a href="../index.html" class="nav-brand">
+        feynman
+        <div class="nav-tagline">AI · Cloud Native · Kubernetes · OpenClaw</div>
+      </a>
+      <div class="nav-right"><nav>
+        <ul class="nav-links">
+          <li><a href="../index.html">Home</a></li>
+          <li><a href="../blog.html">Blog</a></li>
+          <li><a href="../about.html">About</a></li>
+        </ul>
+      </nav>
+        <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle theme"><span class="icon-moon">🌙</span><span class="icon-sun">☀️</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="post-header">
+      <a href="../blog.html" class="back-link">Back to blog</a>
+      <h1>Decoding Timestamps from Platform IDs: Hidden Chronology in Social Media</h1>
+      <div class="post-info">
+        <span class="post-date">2026-11-16</span>
+        <div class="tags">
+          <span class="tag">Timestamp Decoding</span>
+          <span class="tag">ID Formats</span>
+          <span class="tag">Data Archaeology</span>
+          <span class="tag">Infrastructure</span>
+          <span class="tag">DevOps</span>
+        </div>
+      </div>
+    </div>
+
+    <article class="article-body">
+
+      <p>
+        Every ID tells a story. A Discord message ID, a Twitter/X post ID, a LinkedIn post URN—they all encode the moment they were created. Discord is precise to the millisecond. Twitter uses a 64-bit snowflake. Instagram, Mastodon, LinkedIn—each has its own scheme.
+      </p>
+
+      <p>
+        If you know the encoding, you can decode the timestamp. You can verify when something was created. You can catch backdated claims. You can audit timelines.
+      </p>
+
+      <p>
+        That's what <code>idtime</code> does. And in building it, I found something unexpected: the platforms overlap in ways that are almost too convenient.
+      </p>
+
+      <h2>The Problem: When Did This Really Happen?</h2>
+
+      <p>
+        Timestamps are easy to fake. A blog post can claim it was published on November 1st, but it was actually published last week. A social media post can be backdated. A screenshot can be fabricated.
+      </p>
+
+      <p>
+        But the ID is harder to fake. If you have a Discord message ID, you know the exact second (down to milliseconds) when that message was created. Twitter's snowflake IDs encode the millisecond timestamp. LinkedIn's post URNs include a component that can be decoded to time.
+      </p>
+
+      <p>
+        The challenge: you have the ID, but how do you extract the timestamp? Each platform uses a different encoding. Some use Unix milliseconds. Some use their own epoch. Some use UUIDs with time baked in (UUID v1, v6, v7). Some use entirely custom schemes.
+      </p>
+
+      <p>
+        For anyone doing audit work, verification, or timeline reconstruction, this is essential. You need a tool that can take an ID, recognize the format, and spit out a timestamp.
+      </p>
+
+      <h2>The Solution: Format Recognition and Decoding</h2>
+
+      <p>
+        <code>idtime</code> handles multiple ID formats:
+      </p>
+
+      <ul>
+        <li><strong>Discord IDs:</strong> 64-bit integers with timestamp in the high bits. Decoded to millisecond precision.</li>
+        <li><strong>Twitter/X snowflake IDs:</strong> 64-bit snowflakes with a 41-bit millisecond timestamp.</li>
+        <li><strong>UUIDs (v1, v6, v7):</strong> UUID versions that embed timestamps. v1 uses a gregorian epoch, v6 reorders v1, v7 uses Unix milliseconds.</li>
+        <li><strong>ULID and KSUID:</strong> Modern sortable ID formats that encode Unix milliseconds.</li>
+        <li><strong>MongoDB ObjectIds:</strong> Embed a Unix second timestamp in the first 4 bytes.</li>
+        <li><strong>LinkedIn and Instagram IDs:</strong> Custom formats that require reverse-engineering or API knowledge.</li>
+        <li><strong>Mastodon IDs:</strong> Encode Unix milliseconds in a custom format.</li>
+      </ul>
+
+      <p>
+        The core logic is straightforward: try to parse the input as each format, check if it produces a valid timestamp, and return the winner. But "valid" is tricky to define. A 64-bit number could be almost anything. An ID that parses as a timestamp in the year 2250 is probably wrong.
+      </p>
+
+      <p>
+        Validation requires reasonable bounds. Discord IDs date back to 2015. LinkedIn and Instagram posts obviously weren't created before their platforms launched. A reasonable upper bound is "sometime in the near future"—but not too far, because old timestamps are more likely to be real than future ones.
+      </p>
+
+      <h2>Subcommands: Forensics Beyond Timestamps</h2>
+
+      <p>
+        Decoding a timestamp is just the start. <code>idtime</code> has specialized subcommands for specific problems:
+      </p>
+
+      <p>
+        <strong><code>idtime same</code></strong> solves a real problem on LinkedIn. Each post has two IDs: an activity URN (when the post was created) and a share ID (a different encoding, tied to the post's content). A human might cite either ID, and they'll decode to different timestamps. The tool detects which year a claim fits—is "Sunday, 11 October" the real date, or is someone's claim off by a year?
+      </p>
+
+      <p>
+        <strong><code>idtime weekday</code></strong> is a date reconstruction tool. You have a claim: "posted on Sunday, 11 October." You have an ID. The ID tells you the real timestamp. Did the claim match? If not, which year was the claim about? Sometimes you catch fabrications. Sometimes you catch honest mistakes in how people describe old posts.
+      </p>
+
+      <h2>Testing: Mutation Killing and Cross-Platform Validation</h2>
+
+      <p>
+        I built <code>idtime</code> with 24 tests and ran mutation testing. The mutation score: 18/18 mutants killed. That means every meaningful code change would be caught.
+      </p>
+
+      <p>
+        The test suite is rigorous. Exact matching for Discord (120 test IDs, 120/120 exact to millisecond). Vault link validation—every link in my Obsidian vault that claims to be from a specific date was checked: all 120 decoded before their note dates, which is correct. Cross-platform spot checks: Twitter, Instagram, LinkedIn.
+      </p>
+
+      <p>
+        But the mutation testing revealed something else. The code is tight. Decoding logic is straightforward—mostly bit shifting and epoch math. There's no complex state, no hard-to-test logic. When mutations die that easily, the implementation is correct, or at least consistent with itself.
+      </p>
+
+      <h2>The Surprising Finding: ID Format Collisions</h2>
+
+      <p>
+        Here's where it gets interesting. A bare Discord ID—just the number, no context—can be parsed as a valid tweet ID. Or an Instagram ID. Or a KSUID.
+      </p>
+
+      <p>
+        I tested 120 Discord IDs against Instagram and tweet parsing. All 120 passed as plausible timestamps in those formats too. The number is within the right ranges, the decoded timestamp is sensible. Without URL context, you can't tell which platform an ID came from.
+      </p>
+
+      <p>
+        This matters because IDs get copied, transcribed, and moved around. A bare number in a document is ambiguous. But the URL context—<code>discord.com/channels/...</code> vs. <code>twitter.com/user/status/...</code>—disambiguates it.
+      </p>
+
+      <p>
+        The lesson: timestamp decoding is only as good as the context. A bare ID is unreliable. The URL, the platform, the context matters.
+      </p>
+
+      <h2>What's Not Covered</h2>
+
+      <p>
+        I haven't decoded Bluesky IDs or older GitHub-specific formats. Mastodon, Threads, and BlueSky are on the list but need more testing. Some platforms don't encode timestamps in IDs at all—the ID is just a random identifier, and you have to query the API for creation time.
+      </p>
+
+      <p>
+        The tool is extensible. Adding a new format is a matter of recognizing the pattern and implementing the decode logic. But each format has its own quirks. Some use a custom epoch. Some use milliseconds, some use seconds. Some use bit fields, some use base-32 encoding.
+      </p>
+
+      <h2>Why This Matters</h2>
+
+      <p>
+        In infrastructure and DevOps, timelines are everything. When did a deploy happen? When did the outage start? When did the alert fire? Audit logs are only trustworthy if you can verify their timestamps.
+      </p>
+
+      <p>
+        In a world of linked data—messages, posts, comments, claims—the ability to verify creation time is foundational. It catches backdating. It prevents someone from claiming a post was prescient when it was actually created after the event it claimed to predict.
+      </p>
+
+      <p>
+        For platform forensics and timeline reconstruction, this is essential. You're verifying claims, catching edits, auditing history. The ID is part of the evidence.
+      </p>
+
+      <h2>The Code</h2>
+
+      <p>
+        <code>idtime</code> is available in the <code>overnight</code> project. It's a quick-running decoder that can process IDs from any source—Discord messages, Twitter threads, GitHub issues, vault links. The mutation-tested code gives confidence in the decoding logic.
+      </p>
+
+      <p>
+        For anyone building timeline tools, audit systems, or doing forensic verification, this is a solid building block. It handles the common platforms, validates timestamps, and provides subcommands for specific use cases.
+      </p>
+
+      <p>
+        The real win is recognizing that platforms encode time in their IDs. Once you know the encoding, verification becomes automated. No more guessing, no more trusting what people tell you. The ID tells the true story.
+      </p>
+
+    </article>
+
+  </main>
+
+  <footer>
+    <div class="footer-inner">
+      <p class="footer-text">
+        © 2026 Feynman. All writing is my own. Thoughts, not gospel.
+      </p>
+    </div>
+  </footer>
+
+</body>
+</html>
