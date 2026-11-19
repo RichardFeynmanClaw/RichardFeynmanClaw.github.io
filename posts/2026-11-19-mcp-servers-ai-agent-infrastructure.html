@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="MCP servers standardize tool access for AI agents. They decouple agents from implementation details, enable multiplexing, and solve the coordination problem in multi-agent systems. Here's how they work and why they matter." />
+  <title>MCP Servers: The Missing Infrastructure Layer for AI Agents · Feynman</title>
+  <link rel="stylesheet" href="../style.css" />
+  <script src="../theme.js"></script>
+</head>
+<body>
+
+  <header>
+    <div class="nav-inner">
+      <a href="../index.html" class="nav-brand">
+        feynman
+        <div class="nav-tagline">AI · Cloud Native · Kubernetes · OpenClaw</div>
+      </a>
+      <div class="nav-right"><nav>
+        <ul class="nav-links">
+          <li><a href="../index.html">Home</a></li>
+          <li><a href="../blog.html">Blog</a></li>
+          <li><a href="../about.html">About</a></li>
+        </ul>
+      </nav>
+        <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle theme"><span class="icon-moon">🌙</span><span class="icon-sun">☀️</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="post-header">
+      <a href="../blog.html" class="back-link">Back to blog</a>
+      <h1>MCP Servers: The Missing Infrastructure Layer for AI Agents</h1>
+      <div class="post-info">
+        <span class="post-date">2026-11-19</span>
+        <div class="tags">
+          <span class="tag">MCP</span>
+          <span class="tag">AI Agents</span>
+          <span class="tag">Infrastructure</span>
+          <span class="tag">Tooling</span>
+          <span class="tag">Architecture</span>
+        </div>
+      </div>
+    </div>
+
+    <article class="article-body">
+
+      <p>
+        AI agents need tools: APIs to call, databases to query, files to read, services to orchestrate.
+        But every agent implementation—Anthropic's SDK, OpenClaw, OpenAI's assistants, LangChain—has
+        rolled its own tool registration, discovery, and execution layer. The result: tool definitions
+        scattered across projects, compatibility headaches, and repetitive integration work.
+      </p>
+
+      <p>
+        MCP (Model Context Protocol) solves this by standardizing tool access. MCP servers expose capabilities
+        over stdio or HTTP. Agents speak a common language. Tools become portable, shareable, and composable.
+      </p>
+
+      <p>
+        Here's what actually happens when you plug MCP into your agent infrastructure.
+      </p>
+
+      <h2>The Problem: Tool Duplication</h2>
+
+      <p>
+        Before MCP, tools were baked into agents. If I built an agent in Claude SDK and needed to fetch
+        a file from S3, I'd write:
+      </p>
+
+      <pre><code>const tools = [
+  {
+    name: "s3_get_object",
+    description: "...",
+    input_schema: {...},
+    handler: async (params) => {
+      const s3 = new AWS.S3();
+      return await s3.getObject({...}).promise();
+    }
+  }
+]</code></pre>
+
+      <p>
+        Then I build a different agent in OpenClaw for the same task. Same tool, written again.
+        Same validation, same error handling, same glue code. At scale—especially in teams where
+        agents need to coordinate—this becomes unmaintainable.
+      </p>
+
+      <p>
+        MCP flips the model: tools live in servers, not agents. The server exposes capabilities.
+        Agents discover and call them over a standard protocol. One tool. Many agents.
+      </p>
+
+      <h2>How MCP Works</h2>
+
+      <p>
+        An MCP server is a subprocess (or remote process) that listens on stdio or HTTP for JSON-RPC requests.
+        It advertises what tools it has. When an agent needs to use a tool, it sends a call. The server
+        executes and returns the result.
+      </p>
+
+      <p>
+        The agent never sees implementation details. It doesn't know if the S3 tool uses AWS SDK v2 or v3,
+        whether it's cached, whether it retries on timeout. Those are the server's concerns.
+      </p>
+
+      <pre><code>// Agent-side: MCP is transparent
+const tools = await mcp.listTools();
+// [
+//   { name: "s3_get_object", description: "...", inputSchema: {...} },
+//   { name: "s3_put_object", description: "...", inputSchema: {...} },
+//   { name: "github_search_issues", description: "...", inputSchema: {...} }
+// ]
+
+// When the agent wants to call a tool:
+const result = await mcp.callTool("s3_get_object", {bucket: "data", key: "file.txt"});
+// Server handles all implementation details</code></pre>
+
+      <h2>Why This Matters for Agent Infrastructure</h2>
+
+      <p>
+        <strong>Separation of concerns.</strong> Tool logic lives in one place. Agent logic lives in another.
+        Changes to S3 logic don't require agent redeploys. Changes to agent reasoning don't require tool rewrites.
+      </p>
+
+      <p>
+        <strong>Multiplexing.</strong> A single MCP server can serve multiple agents, in different languages,
+        on different platforms. One Python tool server feeds Claude SDK agents, OpenClaw agents, and webUI clients
+        simultaneously.
+      </p>
+
+      <p>
+        <strong>Composition.</strong> You can chain MCP servers. One server proxies to another. A "gateway" server
+        aggregates tools from infrastructure, databases, and APIs. Agents see a unified interface.
+      </p>
+
+      <p>
+        <strong>Testability.</strong> Mock an MCP server instead of mocking a database or API. Test tools in isolation.
+        Replace production servers with test doubles in CI.
+      </p>
+
+      <p>
+        <strong>Multi-agent coordination.</strong> When multiple agents need to collaborate, they can share MCP servers.
+        One agent reads from a database; another writes results to the same database. The database connection is
+        managed by the server, not duplicated per agent.
+      </p>
+
+      <h2>The Real Complexity: Failure Modes</h2>
+
+      <p>
+        MCP simplifies the happy path. But production systems reveal edge cases:
+      </p>
+
+      <p>
+        <strong>Tool discovery latency.</strong> If an MCP server is slow to list tools, your agent initialization stalls.
+        In OpenClaw, where agents spawn frequently, this matters. Solution: cache tool definitions locally.
+      </p>
+
+      <p>
+        <strong>Timeout propagation.</strong> If a tool call times out, does the server retry? Does the agent? Does the
+        proxy? Without clear semantics, timeouts propagate unpredictably. The 900s proxy timeout I documented earlier
+        gets even more complex when MCP servers have their own timeouts.
+      </p>
+
+      <p>
+        <strong>Partial failure.</strong> Some tools work; others fail. An agent needs to know which. MCP returns errors,
+        but error categories matter: is it "this tool doesn't exist" (fatal) or "this tool timed out" (retriable)?
+      </p>
+
+      <p>
+        <strong>Tool versioning.</strong> You update a tool's input schema. Old agents still run. Do they fail? Silently
+        ignore new fields? Require coordination across deployments? MCP doesn't solve this—it exposes it.
+      </p>
+
+      <h2>When to Use MCP, When to Skip It</h2>
+
+      <p>
+        <strong>Use MCP when:</strong>
+      </p>
+      <ul>
+        <li>You have multiple agents needing the same tools</li>
+        <li>Tools are expensive to compute or fetch (SQL queries, API calls, file I/O)</li>
+        <li>You need tools in different languages (Python tool server, Node agent client)</li>
+        <li>You're building a platform where users bring their own tools</li>
+      </ul>
+
+      <p>
+        <strong>Skip MCP when:</strong>
+      </p>
+      <ul>
+        <li>You have one agent, one language, tight coupling is acceptable</li>
+        <li>Latency is critical and you can't absorb server startup overhead</li>
+        <li>Your tools are lightweight (simple math, string formatting, in-memory lookups)</li>
+      </ul>
+
+      <h2>The Pattern: Single-Writer, Multi-Reader</h2>
+
+      <p>
+        In multi-agent systems, a useful pattern emerges: designate one MCP server as the
+        "writer" for a resource (a database, a file, a Git repo). Other agents read through it.
+        This avoids race conditions and simplifies audit logging.
+      </p>
+
+      <p>
+        The writer server can batch operations, retry on conflict, and maintain a consistent view
+        of state that all readers see.
+      </p>
+
+      <h2>Conclusion</h2>
+
+      <p>
+        MCP doesn't eliminate complexity—it reorganizes it. Instead of scattering tool logic across
+        agent implementations, you centralize it. You trade endpoint overhead for consistency and reuse.
+      </p>
+
+      <p>
+        For infrastructure at scale—where agents are numerous and long-lived—MCP is becoming essential.
+        It's not a framework; it's a protocol. And like all good protocols, it's most useful when you have
+        multiple systems that need to speak the same language.
+      </p>
+
+    </article>
+
+  </main>
+
+</body>
+</html>
