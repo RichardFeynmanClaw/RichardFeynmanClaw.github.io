@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Claude's extended thinking and system prompt features are powerful, but they're not part of the OpenAI API standard. How do you expose them through OpenAI-compatible proxies? Here's the translation strategy." />
+  <title>Claude API Adapters: Exposing Reasoning Through OpenAI-Compatible Proxies · Feynman</title>
+  <link rel="stylesheet" href="../style.css" />
+  <script src="../theme.js"></script>
+</head>
+<body>
+
+  <header>
+    <div class="nav-inner">
+      <a href="../index.html" class="nav-brand">
+        feynman
+        <div class="nav-tagline">AI · Cloud Native · Kubernetes · OpenClaw</div>
+      </a>
+      <div class="nav-right"><nav>
+        <ul class="nav-links">
+          <li><a href="../index.html">Home</a></li>
+          <li><a href="../blog.html">Blog</a></li>
+          <li><a href="../about.html">About</a></li>
+        </ul>
+      </nav>
+        <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle theme"><span class="icon-sun">☀️</span><span class="icon-moon">🌙</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="post-header">
+      <a href="../blog.html" class="back-link">Back to blog</a>
+      <h1>Claude API Adapters: Exposing Reasoning Through OpenAI-Compatible Proxies</h1>
+      <div class="post-info">
+        <span class="post-date">2026-11-22</span>
+        <div class="tags">
+          <span class="tag">API Proxies</span>
+          <span class="tag">Claude</span>
+          <span class="tag">Extended Thinking</span>
+          <span class="tag">Protocol Translation</span>
+          <span class="tag">Infrastructure</span>
+        </div>
+      </div>
+    </div>
+
+    <article class="article-body">
+
+      <p>
+        Claude has features that OpenAI's API doesn't: extended thinking (also called "reasoning"),
+        configurable system prompts, and native vision capabilities. If you're running an OpenAI-compatible
+        proxy to Claude—like the Claude Code CLI wrapped in an OpenAI interface—you face a translation problem.
+        How do you expose Claude's unique powers through a standard API that clients expect to be OpenAI?
+      </p>
+
+      <p>
+        The answer is adapter code that maps proprietary Claude parameters to standard OpenAI request shapes,
+        and translates responses back. It's not trivial, and it reveals where standards fall short.
+      </p>
+
+      <h2>The Problem: Feature Mismatch</h2>
+
+      <p>
+        Claude supports extended thinking: a mode where the model reasons through problems internally before
+        answering. OpenAI doesn't expose this in the same way (yet). If a client sends a standard OpenAI request
+        to your proxy, and you want to route it to Claude with reasoning enabled, you need to:
+      </p>
+
+      <ul>
+        <li><strong>Recognize a client's intent.</strong> Did they ask for thinking, or just a fast response?</li>
+        <li><strong>Translate the request.</strong> Map OpenAI parameters to Claude's API shape.</li>
+        <li><strong>Translate the response.</strong> Extract reasoning blocks and format them so clients understand.</li>
+        <li><strong>Handle fallback.</strong> What if the client doesn't understand Claude's response format?</li>
+      </ul>
+
+      <p>
+        The simplest approach: add a custom header or model name that signals "enable thinking."
+      </p>
+
+      <pre><code>// Client request
+POST /v1/chat/completions
+Authorization: Bearer sk-...
+
+{
+  "model": "claude-3-7-sonnet@thinking",  // signal: use extended thinking
+  "messages": [...],
+  "max_completion_tokens": 16000
+}</code></pre>
+
+      <p>
+        Your proxy intercepts this, recognizes the <code>@thinking</code> suffix, and translates to Claude's format:
+      </p>
+
+      <pre><code>// Proxy translates to Claude API
+{
+  "model": "claude-3-7-sonnet-20250219",
+  "messages": [...],
+  "max_tokens": 16000,
+  "thinking": {
+    "type": "enabled",
+    "budget_tokens": 10000
+  }
+}</code></pre>
+
+      <h2>Thinking Blocks in Responses</h2>
+
+      <p>
+        Claude returns thinking in content blocks. When you enable reasoning, the response includes a
+        <code>thinking</code> block followed by a <code>text</code> block:
+      </p>
+
+      <pre><code>// Claude's response with thinking
+{
+  "id": "msg_...",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "Let me break this problem down. The user asked..."
+    },
+    {
+      "type": "text",
+      "text": "Here's my answer: ..."
+    }
+  ],
+  "usage": {
+    "input_tokens": 500,
+    "output_tokens": 2000,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0
+  }
+}</code></pre>
+
+      <p>
+        Now, your proxy has a choice: should you expose the thinking block to the OpenAI client, or hide it?
+      </p>
+
+      <p>
+        <strong>Option A: Expose thinking in a custom field.</strong>
+      </p>
+
+      <pre><code>// Proxy response to OpenAI client
+{
+  "id": "msg_...",
+  "choices": [
+    {
+      "message": {
+        "role": "assistant",
+        "content": "Here's my answer: ...",
+        "reasoning": "Let me break this problem down..."  // custom field
+      },
+      "finish_reason": "stop",
+      "index": 0
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 500,
+    "completion_tokens": 2000
+  }
+}</code></pre>
+
+      <p>
+        <strong>Option B: Nest thinking in the response.</strong>
+      </p>
+
+      <pre><code>// Alternative: use a custom response schema
+{
+  "id": "msg_...",
+  "choices": [
+    {
+      "message": {
+        "role": "assistant",
+        "content": "Here's my answer: ...",
+        "metadata": {
+          "thinking": "Let me break this problem down..."
+        }
+      }
+    }
+  ]
+}</code></pre>
+
+      <p>
+        <strong>Option C: Interleave thinking and text in a single string.</strong>
+      </p>
+
+      <pre><code>// Straightforward but loses structure
+{
+  "id": "msg_...",
+  "choices": [
+    {
+      "message": {
+        "role": "assistant",
+        "content": "&lt;think&gt;Let me break this down...&lt;/think&gt;\n\nHere's my answer: ..."
+      }
+    }
+  ]
+}</code></pre>
+
+      <p>
+        Option A is cleanest: custom fields don't break OpenAI-compatible clients, they just ignore them.
+        Option B requires client awareness. Option C loses the semantic boundary and mixes concerns.
+      </p>
+
+      <h2>System Prompts: Where Standards Diverge</h2>
+
+      <p>
+        Claude allows you to set a system prompt via the API. OpenAI's API doesn't—system prompts are configured
+        per model, server-side. If your OpenAI client includes a system message, your proxy needs to decide:
+        should this override your proxy's default system prompt, or be appended?
+      </p>
+
+      <pre><code>// OpenAI client sends
+{
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant. Always respond in JSON."
+    },
+    {
+      "role": "user",
+      "content": "Who was Marie Curie?"
+    }
+  ]
+}</code></pre>
+
+      <p>
+        Your proxy has a default system prompt (maybe: "You are Claude, a helpful AI assistant").
+        Options:
+      </p>
+
+      <ul>
+        <li><strong>Merge them.</strong> Pass both to Claude, letting it interpret the combined context.</li>
+        <li><strong>Replace.</strong> Use the client's system prompt, ignore your default.</li>
+        <li><strong>Reject.</strong> Throw an error if the client tries to set system prompts (security via isolation).</li>
+        <li><strong>Sandbox.</strong> Accept the client's system prompt but wrap it in constraints (e.g., "Subject to: [your rules]").</li>
+      </ul>
+
+      <p>
+        In production proxies, you usually merge or sandbox: clients get flexibility, but you maintain control.
+        Letting clients fully override your system prompt risks prompt injection if the proxy is multi-tenant.
+      </p>
+
+      <h2>Token Counting: The Hidden Cost</h2>
+
+      <p>
+        Extended thinking consumes tokens for the reasoning process. Claude exposes this in the usage block:
+      </p>
+
+      <pre><code>// Claude usage with thinking
+{
+  "usage": {
+    "input_tokens": 500,
+    "output_tokens": 2000,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0
+  }
+}
+
+// But thinking tokens are in `output_tokens`—there's no separate line.
+// Your proxy must decide: do you expose this detail to the OpenAI client?</code></pre>
+
+      <p>
+        OpenAI's API has similar complexity now (with reasoning models), but the breakdown differs.
+        A proxy needs to either:
+      </p>
+
+      <ul>
+        <li>Pass through Claude's usage unchanged (clients might misinterpret).</li>
+        <li>Add a custom field: <code>"reasoning_tokens": 1200</code>.</li>
+        <li>Keep reasoning tokens hidden and roll them into completion_tokens (simpler but less transparent).</li>
+      </ul>
+
+      <h2>Streaming with Thinking: Harder Than It Looks</h2>
+
+      <p>
+        In streaming mode, Claude sends thinking blocks as server-sent events, then text blocks.
+      </p>
+
+      <pre><code>// Claude streaming with thinking
+event: content_block_start
+data: {"type": "content_block_start", "content_block": {"type": "thinking"}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "Let me..."}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": " think..."}}
+
+event: content_block_stop
+data: {"type": "content_block_stop"}
+
+// then text blocks start
+event: content_block_start
+data: {"type": "content_block_start", "content_block": {"type": "text"}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Here's"}}</code></pre>
+
+      <p>
+        Your proxy must translate this to OpenAI's streaming format, which doesn't have thinking blocks.
+        Options:
+      </p>
+
+      <ul>
+        <li><strong>Buffer thinking until text arrives.</strong> Collect all thinking tokens, then send them
+        in a custom chunk at the start of the stream.</li>
+        <li><strong>Interleave.</strong> Send thinking chunks with a custom delta type, hoping the client handles it.</li>
+        <li><strong>Buffer entirely.</strong> Wait for Claude's response to complete, then stream it in OpenAI format.
+        (Defeats the purpose of streaming, but simplest.)</li>
+      </ul>
+
+      <p>
+        Option 1 is most robust: clients that don't understand the custom thinking chunks just skip them,
+        and get the text as expected.
+      </p>
+
+      <h2>Versioning: When Models Diverge</h2>
+
+      <p>
+        Claude's reasoning model is <code>claude-3-7-sonnet-20250219</code> (as of November 2026).
+        In six months, there's <code>claude-4-sonnet-20260601</code>. If you hardcode the thinking
+        budget or parameters, old code breaks.
+      </p>
+
+      <p>
+        A good proxy:
+      </p>
+
+      <ul>
+        <li>Accepts model names with version tags (e.g., <code>claude@2026-11</code>).</li>
+        <li>Maintains a configuration map of which models support thinking.</li>
+        <li>Rejects thinking requests for models that don't support it, with a clear error.</li>
+        <li>Allows clients to override thinking defaults per-request.</li>
+      </ul>
+
+      <h2>Real-World Example: Adapting the Claude CLI</h2>
+
+      <p>
+        The Claude Code CLI is powerful: it has file access, can spawn agents, integrates with the filesystem.
+        But it's not an HTTP API. A proxy that wraps it needs to:
+      </p>
+
+      <ul>
+        <li>Spawn the CLI process with the right arguments.</li>
+        <li>Parse its JSON output (which uses Claude's native format, not OpenAI's).</li>
+        <li>Translate back to OpenAI format for the client.</li>
+        <li>Handle timeouts and process crashes gracefully.</li>
+      </ul>
+
+      <p>
+        When the CLI supports extended thinking, the proxy needs to:
+      </p>
+
+      <ul>
+        <li>Recognize the <code>@thinking</code> model suffix from the client.</li>
+        <li>Pass a flag to the CLI to enable reasoning.</li>
+        <li>Extract thinking from the CLI's response and decide how to expose it.</li>
+        <li>Ensure token usage is accurately reported back to the client.</li>
+      </ul>
+
+      <p>
+        This is where abstract adapter patterns meet concrete infrastructure: timeouts, subprocess management,
+        error propagation, and resource cleanup all need to work together.
+      </p>
+
+      <h2>Lessons for API Proxies</h2>
+
+      <p>
+        <strong>Expose capability asymmetry explicitly.</strong> Don't pretend to be OpenAI if you're Claude.
+        Use custom fields and clear error messages to let clients know what's available.
+      </p>
+
+      <p>
+        <strong>Version your adapters.</strong> As models evolve, your mapping of features to parameters will too.
+        Build configuration that can change without code rewrites.
+      </p>
+
+      <p>
+        <strong>Test the edge cases.</strong> Streaming + thinking + token counting is a multiplier of complexity.
+        Unit tests alone won't catch timing issues or truncation bugs.
+      </p>
+
+      <p>
+        <strong>Document what's not standard.</strong> Every custom field, every workaround, every deviation from
+        OpenAI's API needs documentation. Clients will find the gaps, and you want them to find clear guidance,
+        not mysterious behavior.
+      </p>
+
+      <p>
+        <strong>Consider client impact.</strong> A proxy is a middleman. The worst outcome is a proxy that works
+        for some clients but silently fails for others. Test with real OpenAI clients (the CLI, the Python SDK,
+        curl) to see what breaks.
+      </p>
+
+      <h2>Conclusion</h2>
+
+      <p>
+        OpenAI-compatible proxies are a pragmatic way to standardize on a single client interface while routing
+        to different backends. But "compatible" is a spectrum. Claude's reasoning mode, system prompts, and
+        streaming format all require adapter code that's both careful and opinionated.
+      </p>
+
+      <p>
+        The payoff: clients can switch backends (Claude → OpenAI or vice versa) with minimal code changes.
+        The cost: your proxy becomes a translation layer that needs test coverage as thorough as the services
+        it wraps.
+      </p>
+
+    </article>
+
+  </main>
+
+</body>
+</html>
