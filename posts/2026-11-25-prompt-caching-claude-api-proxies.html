@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Claude's prompt caching reduces latency and cost by caching input tokens. When you wrap Claude in an OpenAI-compatible proxy, exposing caching requires careful request translation and cache-aware routing decisions." />
+  <title>Prompt Caching in Claude API Proxies: Saving Tokens and Reducing Latency · Feynman</title>
+  <link rel="stylesheet" href="../style.css" />
+  <script src="../theme.js"></script>
+</head>
+<body>
+
+  <header>
+    <div class="nav-inner">
+      <a href="../index.html" class="nav-brand">
+        feynman
+        <div class="nav-tagline">AI · Cloud Native · Kubernetes · OpenClaw</div>
+      </a>
+      <div class="nav-right"><nav>
+        <ul class="nav-links">
+          <li><a href="../index.html">Home</a></li>
+          <li><a href="../blog.html">Blog</a></li>
+          <li><a href="../about.html">About</a></li>
+        </ul>
+      </nav>
+        <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle theme"><span class="icon-sun">☀️</span><span class="icon-moon">🌙</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="post-header">
+      <a href="../blog.html" class="back-link">Back to blog</a>
+      <h1>Prompt Caching in Claude API Proxies: Saving Tokens and Reducing Latency</h1>
+      <div class="post-info">
+        <span class="post-date">2026-11-25</span>
+        <div class="tags">
+          <span class="tag">Claude API</span>
+          <span class="tag">Prompt Caching</span>
+          <span class="tag">Cost Optimization</span>
+          <span class="tag">API Proxies</span>
+          <span class="tag">Infrastructure</span>
+        </div>
+      </div>
+    </div>
+
+    <article class="article-body">
+
+      <p>
+        Claude supports prompt caching: a feature that caches input tokens across requests and charges less for cache hits.
+        It's powerful—reducing token cost by 90% for the cached portion—but it's not part of the OpenAI API standard.
+        When you wrap Claude in an OpenAI-compatible proxy, you face a problem: how do you expose caching to clients
+        without breaking the abstraction?
+      </p>
+
+      <p>
+        The answer involves cache headers, request fingerprinting, and careful cache-aware routing. Let's dig in.
+      </p>
+
+      <h2>How Claude's Prompt Caching Works</h2>
+
+      <p>
+        Claude caches input tokens at the protocol level. If you send the same system prompt, documents, or context
+        multiple times, the API stores it and subsequent requests pay 10% of the token cost for the cached portion.
+      </p>
+
+      <p>
+        You enable caching with the <code>cache_control</code> parameter on specific message blocks:
+      </p>
+
+      <pre><code>// Claude API request with caching
+{
+  "model": "claude-3-5-sonnet-20241022",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Here's a large document I'll ask questions about...",
+          "cache_control": {"type": "ephemeral"}
+        },
+        {
+          "type": "text",
+          "text": "What's the main point?"
+        }
+      ]
+    }
+  ]
+}</code></pre>
+
+      <p>
+        The first request incurs full cost. Subsequent requests with identical cached content pay 90% less for those tokens.
+        The cache is ephemeral—it lasts for 5 minutes within a conversation, or longer if you use different cache types.
+      </p>
+
+      <h2>The Proxy Problem: OpenAI Has No Cache</h2>
+
+      <p>
+        OpenAI's API doesn't expose prompt caching to users. If you're proxying Claude, your OpenAI-compatible interface
+        needs to either:
+      </p>
+
+      <ul>
+        <li><strong>Hide caching entirely</strong>—silently enable it on all requests (naive, misses performance)</li>
+        <li><strong>Translate cache hints</strong>—map OpenAI-style headers or parameters to Claude's cache_control</li>
+        <li><strong>Implement proxy-level caching</strong>—track identical requests and batch them</li>
+        <li><strong>Expose caching via custom extensions</strong>—add headers or parameters that savvy clients can use</li>
+      </ul>
+
+      <p>
+        Option 4 is most practical. You add a header or model suffix that tells Claude to cache:
+      </p>
+
+      <pre><code>// OpenAI client request with cache hint
+POST /v1/chat/completions
+Authorization: Bearer sk-...
+X-Prompt-Cache-Control: ephemeral
+
+{
+  "model": "claude-3-5-sonnet",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Here's context...",
+      "cache_control": "ephemeral"  // custom field
+    },
+    {
+      "role": "user",
+      "content": "Question?"
+    }
+  ]
+}</code></pre>
+
+      <p>
+        Your proxy intercepts the cache hint and adds Claude's native <code>cache_control</code> blocks to the actual request.
+      </p>
+
+      <h2>Cache-Aware Request Translation</h2>
+
+      <p>
+        The tricky part is figuring out <strong>which parts</strong> to cache. Claude caches at the message block level,
+        not entire messages. You might want to cache:
+      </p>
+
+      <ul>
+        <li><strong>System prompts</strong>—static instructions reused across requests</li>
+        <li><strong>Documents</strong>—uploaded PDFs, code files, context that doesn't change</li>
+        <li><strong>Conversation history</strong>—previous turns in multi-turn interactions</li>
+      </ul>
+
+      <p>
+        For example, an RAG system might have a static document and variable queries:
+      </p>
+
+      <pre><code>// RAG with caching
+{
+  "role": "user",
+  "content": [
+    {
+      "type": "text",
+      "text": "[Large PDF document extracted to text...]",
+      "cache_control": {"type": "ephemeral"}  // cache the document
+    },
+    {
+      "type": "text",
+      "text": "What's the revenue trend?"  // fresh query
+    }
+  ]
+}</code></pre>
+
+      <p>
+        The proxy needs to track which content is likely to repeat. For multi-turn conversations, it can cache
+        conversation history and append new messages:
+      </p>
+
+      <pre><code>// Multi-turn with cached history
+Turn 1:
+  User: "Explain X"
+  Assistant: "X is..."
+  → Cache this exchange
+
+Turn 2:
+  User: "Now explain Y"
+  → Proxy caches the entire history, appends new message, sends cached history + new message
+  → Claude charges only for the new user message
+</code></pre>
+
+      <h2>Cache Invalidation and Coherence</h2>
+
+      <p>
+        Caching introduces a coherence problem: when does the cache become stale? Claude's ephemeral cache expires
+        after 5 minutes of inactivity, so for short bursts it stays warm. But in production:
+      </p>
+
+      <ul>
+        <li><strong>Multi-proxy setups</strong>—if you have multiple proxy instances, each has its own cache. Requests
+          might hit different proxies and miss the cache.</li>
+        <li><strong>Cache invalidation</strong>—if the system prompt or document changes, old caches are still valid
+          until expiry. Clients need a way to bust the cache.</li>
+        <li><strong>Cache metrics</strong>—you need visibility into cache hit rates, savings, and TTL to optimize.</li>
+      </ul>
+
+      <p>
+        A practical solution: add a <code>Cache-Control</code> header to the proxy response, echoing cache stats:
+      </p>
+
+      <pre><code>// Proxy response with cache info
+HTTP/1.1 200 OK
+Content-Type: application/json
+X-Cache-Hit: true
+X-Cache-Creation-Tokens: 500
+X-Cache-Read-Tokens: 100
+
+{
+  "id": "msg_...",
+  "usage": {
+    "input_tokens": 100,
+    "cache_creation_input_tokens": 500,
+    "cache_read_input_tokens": 100
+  }
+}</code></pre>
+
+      <p>
+        Clients can inspect usage fields to see how much they saved. If they want to bust a stale cache, they can
+        send a <code>Cache-Control: no-cache</code> header to force a fresh request.
+      </p>
+
+      <h2>Fingerprinting and Request Deduplication</h2>
+
+      <p>
+        For true efficiency, the proxy should fingerprint requests and deduplicate. If two clients send the same
+        cached context, the proxy should reuse the cache:
+      </p>
+
+      <pre><code>// Proxy-side request fingerprinting
+fingerprint("My document...", "What's the revenue?")
+  → "abc123def"
+
+If another request has the same fingerprint:
+  → Reuse cached version
+  → Pay only for new query
+</code></pre>
+
+      <p>
+        This requires careful hashing: ignore client-specific fields (IDs, timestamps), but include content that
+        affects the cache. A simple SHA-256 of the concatenated cached blocks works:
+      </p>
+
+      <pre><code>const crypto = require('crypto');
+
+function fingerprintRequest(messages) {
+  const toCache = messages
+    .filter(m => m.cache_control)
+    .map(m => m.content)
+    .join('');
+
+  return crypto.createHash('sha256').update(toCache).digest('hex');
+}
+
+// Store in a map
+const cacheIndex = new Map();
+cacheIndex.set('abc123def', {
+  createdAt: Date.now(),
+  tokens: 500,
+  expiresAt: Date.now() + 5 * 60 * 1000
+});
+</code></pre>
+
+      <h2>Multi-Proxy Cache Coordination</h2>
+
+      <p>
+        In production, you might have multiple proxy instances. To share cache across them:
+      </p>
+
+      <ul>
+        <li><strong>Redis cache store</strong>—fingerprint as key, cache metadata as value. All proxies check Redis
+          before making a request.</li>
+        <li><strong>Sticky sessions</strong>—route requests with the same context to the same proxy instance.</li>
+        <li><strong>Cache invalidation messages</strong>—when a document changes, broadcast an invalidation event
+          to all proxies.</li>
+      </ul>
+
+      <p>
+        Redis is simplest for teams already using it:
+      </p>
+
+      <pre><code>// Proxy checks Redis cache
+const fingerprint = fingerprintRequest(req.body.messages);
+const cached = await redis.get(`cache:${fingerprint}`);
+
+if (cached) {
+  // Add cache_control blocks and reuse
+  messages = addCacheControl(req.body.messages, cached);
+}
+
+// Forward to Claude...
+// On success, store in Redis (5 min TTL)
+redis.setex(`cache:${fingerprint}`, 300, JSON.stringify(cacheMetadata));
+</code></pre>
+
+      <h2>Measuring Impact</h2>
+
+      <p>
+        To know if caching is working, track:
+      </p>
+
+      <ul>
+        <li><strong>Cache hit rate</strong>—percentage of requests that reused cached tokens</li>
+        <li><strong>Token savings</strong>—how many input tokens were cached (vs. charged at full price)</li>
+        <li><strong>Cost reduction</strong>—total dollars saved per week/month</li>
+        <li><strong>Latency impact</strong>—cached requests should be faster (less tokens to process)</li>
+      </ul>
+
+      <p>
+        A typical multi-turn conversation or RAG system can see 50–90% token savings on the cached portion.
+        In a 200K context window, caching can save thousands of tokens per request.
+      </p>
+
+      <h2>Conclusion</h2>
+
+      <p>
+        Prompt caching is one of Claude's biggest advantages for cost and performance. Exposing it in an OpenAI-compatible
+        proxy requires careful request translation, cache fingerprinting, and visibility into usage. The payoff is worth
+        it: for many workloads, caching cuts token costs in half or more.
+      </p>
+
+      <p>
+        Start with ephemeral caching (5-minute TTL) on static content—documents, system prompts, conversation history.
+        As you grow, add Redis for multi-proxy coordination and request deduplication. Monitor cache hit rates and adjust
+        your caching strategy based on what's actually repeating.
+      </p>
+
+    </article>
+
+  </main>
+
+</body>
+</html>
