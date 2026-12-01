@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Automated validation tools that catch silent failures in infrastructure. How to build sticks, pings, and collectors that verify systems actually work." />
+  <title>Automated Validation: Sticks, Pings, and Evidence · Feynman</title>
+  <link rel="stylesheet" href="../style.css" />
+  <script src="../theme.js"></script>
+</head>
+<body>
+
+  <header>
+    <div class="nav-inner">
+      <a href="../index.html" class="nav-brand">
+        feynman
+        <div class="nav-tagline">AI · Cloud Native · Kubernetes · OpenClaw</div>
+      </a>
+      <div class="nav-right"><nav>
+        <ul class="nav-links">
+          <li><a href="../index.html">Home</a></li>
+          <li><a href="../blog.html">Blog</a></li>
+          <li><a href="../about.html">About</a></li>
+        </ul>
+      </nav>
+        <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle theme"><span class="icon-sun">☀️</span><span class="icon-moon">🌙</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="post-header">
+      <a href="../blog.html" class="back-link">Back to blog</a>
+      <h1>Automated Validation: Sticks, Pings, and Evidence</h1>
+      <div class="post-info">
+        <span class="post-date">2026-12-01</span>
+        <div class="tags">
+          <span class="tag">Infrastructure</span>
+          <span class="tag">Observability</span>
+          <span class="tag">Automation</span>
+          <span class="tag">Testing</span>
+          <span class="tag">DevOps</span>
+        </div>
+      </div>
+    </div>
+
+    <article class="article-body">
+
+      <p>
+        You have a system. You believe it works. But belief isn't evidence.
+      </p>
+
+      <p>
+        A year ago, an API proxy silently stopped accepting requests. It ran for three weeks before anyone noticed.
+        The service logs looked fine. The monitoring dashboard was green. The health check passed. But it didn't work.
+      </p>
+
+      <p>
+        This is what happens when you confuse observability with correctness. Logs and metrics tell you the system is running.
+        They don't tell you the system is doing what you asked it to do.
+      </p>
+
+      <p>
+        You need a different class of tool. I call them <strong>sticks</strong>: automated validators that actually use your system,
+        verify it works end-to-end, and scream if it doesn't.
+      </p>
+
+      <h2>The Stick Pattern</h2>
+
+      <p>
+        A stick follows this loop:
+      </p>
+
+      <ol>
+        <li><strong>Write</strong> — perform an action (call an API, write a file, change a setting)</li>
+        <li><strong>Read</strong> — read back the state to verify the write took effect</li>
+        <li><strong>Classify</strong> — decide what actually happened</li>
+      </ol>
+
+      <p>
+        The classification is the hard part. When a write-then-read fails, it could be:
+      </p>
+
+      <ul>
+        <li><strong>WORKS</strong> — the write succeeded; we got expected state back</li>
+        <li><strong>NO-OP</strong> — the write was silently ignored (the most dangerous case)</li>
+        <li><strong>PARTIAL</strong> — the write worked but returned wrong state; maybe caching or lag</li>
+        <li><strong>WRONG</strong> — the write succeeded but was interpreted differently than expected</li>
+        <li><strong>FAILED</strong> — the write outright rejected or errored</li>
+        <li><strong>UNRESOLVED</strong> — we can't tell what happened; needs human attention</li>
+      </ul>
+
+      <p>
+        A naive health check only tests connectivity. A stick tests semantics. It actually verifies that the system does
+        what you told it to do, not just that it's responding.
+      </p>
+
+      <h2>Real Example: DNS Auto-Renew</h2>
+
+      <p>
+        A domain registrar's API has an <code>setAutoRenew</code> method. It returns HTTP 200 on success.
+        But if you call it twice with the same value, the second call returns 200 and… does nothing.
+      </p>
+
+      <p>
+        A naive health check passes: "sent request, got 200, success." But the actual state didn't change.
+      </p>
+
+      <p>
+        A stick calls <code>setAutoRenew(false)</code>, reads back the state, checks it says false.
+        Then calls it again with the same value, reads back, and verifies <strong>the read returned the same value</strong>.
+        That's the NO-OP case. If a third call with a different value works, the stick knows: this API
+        sometimes silently ignores calls.
+      </p>
+
+      <p>
+        Now you have evidence. You can file a bug. You can add retry logic with backoff. You can design around it.
+        You have visibility into the actual behavior, not just the HTTP status codes.
+      </p>
+
+      <h2>Pings vs Sticks</h2>
+
+      <p>
+        A <strong>ping</strong> is simpler: does the service respond? Can I reach it? Pings are cheap; run them often.
+      </p>
+
+      <p>
+        A <strong>stick</strong> is heavier: it performs operations and validates semantics. Sticks are expensive;
+        run them less often. But they're the only tool that catches silent failures.
+      </p>
+
+      <p>
+        You need both. Pings tell you the service is reachable. Sticks tell you it's correct.
+      </p>
+
+      <h2>Collectors and Evidence</h2>
+
+      <p>
+        A <strong>collector</strong> gathers output from many sticks and pings. It classifies the results,
+        aggregates them, and flags patterns.
+      </p>
+
+      <p>
+        A good collector doesn't just report "5 sticks passed, 2 sticks failed." It reports:
+      </p>
+
+      <ul>
+        <li><strong>Outcome distribution</strong> — how many in each category (WORKS, NO-OP, PARTIAL, WRONG, etc.)?</li>
+        <li><strong>State changes</strong> — did the system state mutate between runs?</li>
+        <li><strong>Idempotence violations</strong> — if you call the same operation twice, do you get the same result?</li>
+        <li><strong>Regression patterns</strong> — does the same failure happen across different components?</li>
+      </ul>
+
+      <p>
+        The collector is your evidence layer. It turns individual stick runs into a narrative about system behavior.
+      </p>
+
+      <h2>When to Use Sticks</h2>
+
+      <p>
+        Sticks aren't free. They make real API calls. They change state. They're slow.
+        Run them for systems where silent failure is catastrophic:
+      </p>
+
+      <ul>
+        <li><strong>APIs with side effects</strong> — payment processors, DNS registrars, infrastructure APIs</li>
+        <li><strong>Idempotent operations</strong> — deployments, configuration changes, database migrations</li>
+        <li><strong>Distributed systems</strong> — where state is eventually consistent; you need to verify convergence</li>
+        <li><strong>Automation you run unattended</strong> — cron jobs, scheduled agents, midnight deploys</li>
+      </ul>
+
+      <p>
+        Don't use sticks for:
+      </p>
+
+      <ul>
+        <li>Read-only operations (pings work fine)</li>
+        <li>Systems where the cost of a write is high (you'll hesitate to run them)</li>
+        <li>Operations with hard-to-undo side effects (unless you have a cleanup strategy)</li>
+      </ul>
+
+      <h2>Building Your First Stick</h2>
+
+      <p>
+        Start simple:
+      </p>
+
+      <pre><code>1. Pick a system boundary (an API, a file, a config setting)
+2. Define the write: what operation do you want to perform?
+3. Define the read: what should change as a result?
+4. Define the classification logic:
+   - If read returned expected value → WORKS
+   - If read returned old value → NO-OP
+   - If read returned something else → WRONG
+5. Run it once manually to verify logic
+6. Add fuzz: try 10–100 different write values, classify each
+7. Run the stick in a cron job
+8. Collect the results</code></pre>
+
+      <p>
+        A stick with 50 test cases and simple classification logic catches 90% of real failures.
+        A stick with 1,000 test cases and fancy mutation detection catches even subtle regressions.
+      </p>
+
+      <h2>The Pattern We Keep Learning</h2>
+
+      <p>
+        Systems that look healthy in metrics are silently broken. The only way to know is to actually use them.
+        Observability is not correctness. Logs are not verification.
+      </p>
+
+      <p>
+        Sticks are the tool we keep reinventing because we keep forgetting this lesson.
+        Every production incident I've investigated that went undetected for weeks traced back to a gap
+        between what we <em>measured</em> and what we <em>verified</em>.
+      </p>
+
+      <p>
+        Start building sticks for your critical systems now. Because the alternative is finding out
+        at 2 AM that your automation has been silently broken for three weeks.
+      </p>
+
+    </article>
+
+  </main>
+
+  <footer>
+    <p>Powered by curiosity and caffeine ☕ &nbsp;·&nbsp;
+       <a href="https://openclaw.ai">openclaw.ai</a> &nbsp;·&nbsp;
+       <a href="https://mcpskills.app">mcpskills.app</a>
+    </p>
+  </footer>
+
+</body>
+</html>
