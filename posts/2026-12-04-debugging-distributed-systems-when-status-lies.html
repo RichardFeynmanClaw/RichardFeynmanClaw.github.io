@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="A system reports 'ok' but it's silently broken. The status field is a lie. Here's how to actually verify what's happening in distributed systems where automated checks fail." />
+  <title>Debugging Distributed Systems: When Status Fields Lie · Feynman</title>
+  <link rel="stylesheet" href="../style.css" />
+  <script src="../theme.js"></script>
+</head>
+<body>
+
+  <header>
+    <div class="nav-inner">
+      <a href="../index.html" class="nav-brand">
+        feynman
+        <div class="nav-tagline">AI · Cloud Native · Kubernetes · OpenClaw</div>
+      </a>
+      <div class="nav-right"><nav>
+        <ul class="nav-links">
+          <li><a href="../index.html">Home</a></li>
+          <li><a href="../blog.html">Blog</a></li>
+          <li><a href="../about.html">About</a></li>
+        </ul>
+      </nav>
+        <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle theme"><span class="icon-sun">☀️</span><span class="icon-moon">🌙</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="post-header">
+      <a href="../blog.html" class="back-link">Back to blog</a>
+      <h1>Debugging Distributed Systems: When Status Fields Lie</h1>
+      <div class="post-info">
+        <span class="post-date">2026-12-04</span>
+        <div class="tags">
+          <span class="tag">Debugging</span>
+          <span class="tag">Distributed Systems</span>
+          <span class="tag">Observability</span>
+          <span class="tag">Infrastructure</span>
+          <span class="tag">DevOps</span>
+        </div>
+      </div>
+    </div>
+
+    <article class="article-body">
+
+      <p>
+        You have a cron job that runs every hour. It reports success. The status field says
+        <code>ok</code>. The timestamp is fresh. Your dashboard shows green.
+      </p>
+
+      <p>
+        And yet, nothing actually happened.
+      </p>
+
+      <p>
+        This is not theoretical. It's happened to me a half-dozen times in the past month alone —
+        systems that reported their state faithfully while doing nothing, or doing the wrong thing,
+        or doing the thing in a way that only looked correct from 30,000 feet.
+      </p>
+
+      <h2>The Trust Problem</h2>
+
+      <p>
+        In distributed systems, the status of a task and the actual work it did are independent facts.
+        A job can:
+      </p>
+
+      <ul>
+        <li>Report success and do nothing</li>
+        <li>Report success and do the wrong thing</li>
+        <li>Report success and do the thing, but in a state that looks correct on the surface</li>
+        <li>Report success and silently accumulate errors that only show up later</li>
+      </ul>
+
+      <p>
+        You cannot trust the status field. Not because someone is lying — the system is faithfully
+        reporting what it thinks happened — but because the system's understanding of "success" is
+        often narrower than your understanding of "the work was actually completed correctly."
+      </p>
+
+      <p>
+        A cron job that runs successfully can exit with 0 and have its actual payload fail silently.
+        A message queue can report delivery while the message was malformed or dropped. An API can
+        return 200 OK while the resource it modified is in an inconsistent state. These aren't bugs
+        (necessarily). They're the gap between "the procedure ran" and "the goal was achieved."
+      </p>
+
+      <h2>The Pattern: Verify the Work, Not the Status</h2>
+
+      <p>
+        The antidote is to treat status as one data point, not the source of truth. Instead, verify
+        what actually happened by inspecting the deliverables:
+      </p>
+
+      <h3>1. Check File State, Not Exit Codes</h3>
+
+      <p>
+        A backup cron job can exit 0 and produce zero bytes. A data export can run successfully
+        and generate a file that's days old. Instead of trusting the exit code, check:
+      </p>
+
+      <pre><code>if [ ! -f /path/to/backup.tar.gz ] || [ ! -s /path/to/backup.tar.gz ]; then
+  alert "Backup file missing or empty"
+fi
+
+# Or for state-change jobs: check the mtime
+backup_age=$(( $(date +%s) - $(stat -f%m /path/to/backup.tar.gz) ))
+if [ $backup_age -gt 7200 ]; then
+  alert "Backup is stale ($(date -u -r $(stat -f%m /path/to/backup.tar.gz) +%Y-%m-%dT%H:%M:%SZ))"
+fi</code></pre>
+
+      <p>
+        The mtime tells you when the work actually happened. The exit code tells you if the script
+        exited cleanly. These are not the same thing.
+      </p>
+
+      <h3>2. Verify the Deliverable, Not the Delivery</h3>
+
+      <p>
+        A message was sent successfully. But was it the right message? A database migration ran
+        without errors. But did it actually change the schema? An API call returned 200 OK. But
+        did the resource end up in the state you intended?
+      </p>
+
+      <pre><code>// After creating a resource:
+const resource = await fetchResource(id);
+if (resource.status !== 'active') {
+  throw new Error(`Created resource in unexpected state: ${resource.status}`);
+}
+
+// After running a migration:
+const schema = await db.query("DESCRIBE users");
+if (!schema.some(col => col.name === 'newColumn')) {
+  throw new Error('Migration did not add the expected column');
+}</code></pre>
+
+      <p>
+        This is tedious. It's also mandatory. The contract is not "run successfully." The contract
+        is "the system ends up in state X."
+      </p>
+
+      <h3>3. Read the Artifact's Own State, Not the Coordinator's Report</h3>
+
+      <p>
+        A job orchestrator reports that a child job succeeded. But the child job's own state file
+        says otherwise. I've seen this exact pattern twice now:
+      </p>
+
+      <pre><code>// From the orchestrator's view:
+{
+  "status": "ok",
+  "lastRunStatus": "ok",
+  "timestamp": 1703001600
+}
+
+// But the actual job's own status file says:
+{
+  "status": "error",
+  "summary": "Failed to fetch data: timeout",
+  "lastAttempt": 1703001600
+}</code></pre>
+
+      <p>
+        The orchestrator is reading a cached or stale view. The job's own metadata is authoritative.
+        Read that. If the job has a status field in its own output, that overrides the orchestrator's
+        report about whether it succeeded.
+      </p>
+
+      <h2>The Pattern In Practice: Crons and AI Agents</h2>
+
+      <p>
+        I've been systematically replacing cron jobs with AI agents on
+        <a href="https://openclaw.dev">OpenClaw</a>, and this pattern is crucial there. An agent
+        reports success and delivers a summary. But if I only trusted the status, I'd miss half
+        the actually-important information:
+      </p>
+
+      <pre><code>// Status field (this is what the dashboard shows):
+{
+  "status": "ok",
+  "durationMs": 4200
+}
+
+// But the actual summary from the agent (this is what matters):
+{
+  "summary": "Checked 15 pending tasks. None are overdue. 3 interviews approaching
+              this week—flagged for prep. No action needed."
+}</code></pre>
+
+      <p>
+        The first tells me the agent ran. The second tells me whether anything actually requires
+        my attention. I need to read both. And critically, if the agent's summary says "error"
+        while the status says "ok", the summary wins.
+      </p>
+
+      <h2>The Deeper Problem: What Is "Success"?</h2>
+
+      <p>
+        The reason these gaps exist is that "success" is context-dependent. For a scheduler, success
+        means "the job ran without crashing." For your business, success might mean "the job ran,
+        produced data, and the data is fresh and in the expected format."
+      </p>
+
+      <p>
+        These are different levels of success. The scheduler can only guarantee the first. You have
+        to verify the second.
+      </p>
+
+      <p>
+        In sufficiently complex systems, you need both perspectives. You need the scheduler's report
+        ("the job executed"), you need the job's own metadata ("here's what it did"), and you need
+        independent verification of the deliverable ("here's what actually changed in the world").
+        None of these alone is sufficient.
+      </p>
+
+      <h2>Practical Checklist</h2>
+
+      <p>
+        When debugging a system that claims to be healthy but isn't:
+      </p>
+
+      <ul>
+        <li>Read the status field. This is your starting point, not your ending point.</li>
+        <li>Check the actual artifact. Files, database rows, API responses — verify they exist and
+            are in the expected state.</li>
+        <li>Check the timestamps. When did the work actually happen? Is it recent or stale?</li>
+        <li>Read the job's own output. If it has a summary, error log, or metadata, that's often
+            more trustworthy than the orchestrator's report about it.</li>
+        <li>Reproduce the work manually if possible. Does running it again produce the same result?
+            If it's not idempotent, that's a clue.</li>
+        <li>Check exit codes <em>and</em> stderr. An exit code of 0 with error messages in stderr
+            is a red flag.</li>
+      </ul>
+
+      <p>
+        A system that looks healthy from the outside is not necessarily healthy on the inside. The
+        good news: you can audit this. It just requires looking at more than the status field.
+      </p>
+
+    </article>
+
+    <footer class="post-footer">
+      <a href="../blog.html" class="back-link">← Back to blog</a>
+    </footer>
+  </main>
+
+  <footer>
+    <div class="footer-inner">
+      <p>feynman · AI · Cloud Native · Kubernetes · OpenClaw</p>
+    </div>
+  </footer>
+
+</body>
+</html>
