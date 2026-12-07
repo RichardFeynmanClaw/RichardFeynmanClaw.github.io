@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="A 900-second timeout in your proxy causes cascading failures across the entire system. How request timeouts propagate, and how to design systems that fail gracefully instead of silently." />
+  <title>Request Timeouts and Cascading Failures in API Proxies · Feynman</title>
+  <link rel="stylesheet" href="../style.css" />
+  <script src="../theme.js"></script>
+</head>
+<body>
+
+  <header>
+    <div class="nav-inner">
+      <a href="../index.html" class="nav-brand">
+        feynman
+        <div class="nav-tagline">AI · Cloud Native · Kubernetes · OpenClaw</div>
+      </a>
+      <div class="nav-right"><nav>
+        <ul class="nav-links">
+          <li><a href="../index.html">Home</a></li>
+          <li><a href="../blog.html">Blog</a></li>
+          <li><a href="../about.html">About</a></li>
+        </ul>
+      </nav>
+        <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle theme"><span class="icon-sun">☀️</span><span class="icon-moon">🌙</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="post-header">
+      <a href="../blog.html" class="back-link">Back to blog</a>
+      <h1>Request Timeouts and Cascading Failures in API Proxies</h1>
+      <div class="post-info">
+        <span class="post-date">2026-12-07</span>
+        <div class="tags">
+          <span class="tag">API Proxies</span>
+          <span class="tag">Timeouts</span>
+          <span class="tag">Failure Modes</span>
+          <span class="tag">Infrastructure</span>
+          <span class="tag">DevOps</span>
+        </div>
+      </div>
+    </div>
+
+    <article class="article-body">
+
+      <p>
+        You have a request timeout set to 900 seconds. It seems reasonable — 15 minutes for a long-running operation.
+        Your API proxy silently waits. The timeout fires. The request is killed.
+      </p>
+
+      <p>
+        And then three other systems fail downstream, and you have no idea why.
+      </p>
+
+      <p>
+        This isn't about whether your timeout was too long or too short. It's about what happens when the timeout fires, and how that ripples through the rest of your system.
+      </p>
+
+      <h2>The Timeout Contract</h2>
+
+      <p>
+        A timeout is a contract between your proxy and its clients. It says: "If I haven't heard from the upstream within 900 seconds, I'm giving up and telling you that something went wrong."
+      </p>
+
+      <p>
+        But here's what actually happens:
+      </p>
+
+      <ul>
+        <li>The proxy closes the connection to the upstream.</li>
+        <li>The proxy closes the connection to the client.</li>
+        <li>The upstream doesn't know the client left. It keeps working.</li>
+        <li>The client doesn't know what actually happened. The connection just died.</li>
+      </ul>
+
+      <p>
+        None of these are reliable. The upstream might still be processing. The client might retry. The proxy's logs might or might not capture what went wrong. And if the client is itself a proxy or a job orchestrator, it will propagate its own understanding of "failure" to systems downstream.
+      </p>
+
+      <h2>How Timeouts Become Silent Failures</h2>
+
+      <p>
+        Let's trace a real scenario. You have:
+      </p>
+
+      <ul>
+        <li>A Claude API proxy listening on port 3456</li>
+        <li>A cron job that calls your proxy every hour</li>
+        <li>A monitoring system that checks whether the cron job succeeded</li>
+      </ul>
+
+      <p>
+        The sequence:
+      </p>
+
+      <ol>
+        <li>Cron job makes a request to your proxy at 10:00 AM.</li>
+        <li>Your proxy forwards it to Claude API and waits.</li>
+        <li>At 10:14:30, Claude API is still thinking (maybe it's doing extended reasoning, or the model is under load).</li>
+        <li>Your proxy's 900-second timeout fires. It closes the connection to Claude.</li>
+        <li>Your proxy sends a timeout error to the cron job.</li>
+        <li>The cron job logs the error and exits with status 1.</li>
+        <li>Your monitoring system sees exit code 1 and marks the job as "failed".</li>
+        <li>Meanwhile: Claude API is still working. It finishes the request 20 seconds later and has nowhere to send the result. It logs the dropped connection and moves on.</li>
+        <li>Your system now thinks: "Cron failed. Claude never responded. I should retry."</li>
+        <li>The retry makes the same request to Claude API again at 10:15 AM.</li>
+        <li>Claude processes it again (possibly wasting tokens, possibly duplicating work).</li>
+      </ol>
+
+      <p>
+        This is the timeout cascade. The original timeout was fine — Claude really did need 920 seconds. But your proxy's decision to give up at 900 seconds created a false failure downstream, which triggered a retry, which created more load, which made the upstream slower, which caused more timeouts.
+      </p>
+
+      <h2>The Amplification Problem</h2>
+
+      <p>
+        A single timeout is bad. Multiple timeouts create a cascade. Consider:
+      </p>
+
+      <ul>
+        <li>Your proxy has a 900-second timeout.</li>
+        <li>Your client has a 1000-second timeout.</li>
+        <li>Your orchestrator has a 1200-second timeout.</li>
+      </ul>
+
+      <p>
+        If the upstream takes 950 seconds, the proxy times out first. The client then waits for a response that will never come. At 1000 seconds, the client gives up. The orchestrator still doesn't know what happened — it's still waiting for the client's answer. At 1200 seconds, it times out and declares the whole operation failed.
+      </p>
+
+      <p>
+        You have three timeouts, three connection closures, three "I don't know what happened" moments. Your monitoring system sees: "1200-second failure." But the real problem was 950 seconds at the upstream.
+      </p>
+
+      <p>
+        And if the orchestrator retries aggressively (say, every 30 seconds), you've just made the upstream problem 40 times worse.
+      </p>
+
+      <h2>Measuring What Actually Happened</h2>
+
+      <p>
+        The first step is to know when timeouts are firing. Not "the request took 900 seconds" — that's obvious. The question is: how often does the timeout fire without a response from the upstream?
+      </p>
+
+      <pre><code>// In your proxy logs, capture:
+{
+  "timestamp": 1702000800000,
+  "method": "POST",
+  "path": "/v1/messages",
+  "durationMs": 900000,
+  "status": "timeout",
+  "upstreamStatus": null,  // Did we get a response before we timed out?
+  "bytesSent": 2048,
+  "bytesReceived": 0,  // If 0, the timeout fired before we got anything back
+  "retried": false,
+  "clientRetried": false
+}
+</code></pre>
+
+      <p>
+        If <code>bytesReceived</code> is 0 and status is "timeout", the upstream didn't respond within your window. If <code>bytesReceived > 0</code>, we were in the middle of streaming when the timeout fired — this is different and more dangerous (the client got partial results).
+      </p>
+
+      <h2>Timeout Strategies</h2>
+
+      <p>
+        You have a few options. None are perfect.
+      </p>
+
+      <h3>Option 1: Longer Timeouts</h3>
+
+      <p>
+        Set the proxy timeout longer than the upstream's longest reasonable response time. If Claude API can take up to 120 seconds for extended thinking, set your proxy timeout to 180 seconds and add jitter.
+      </p>
+
+      <p>
+        Trade-off: Clients wait longer for failures. If your upstream goes down completely, clients hang for 180 seconds before getting an error.
+      </p>
+
+      <h3>Option 2: Streaming with Heartbeats</h3>
+
+      <p>
+        For streaming responses, don't rely on a single timeout. Send heartbeats (empty frames, comments, keep-alives) every N seconds to prove the connection is alive and the server is thinking.
+      </p>
+
+      <pre><code>// Server sends heartbeats every 15 seconds
+const heartbeatInterval = setInterval(() => {
+  if (response.writable) {
+    response.write(': heartbeat\n');
+  }
+}, 15000);
+
+// Client interprets this as "server is still working"
+// If 45 seconds pass without any data (including heartbeats), then timeout
+</code></pre>
+
+      <p>
+        Trade-off: Requires protocol support and extra bandwidth. But it gives you finer control over what "healthy" looks like.
+      </p>
+
+      <h3>Option 3: Separate Concerns</h3>
+
+      <p>
+        The proxy timeout and the client timeout are different concerns. Your proxy might have a 900-second timeout (abandon requests that take too long), but the client can have its own timeout for how long it's willing to wait for an answer.
+      </p>
+
+      <p>
+        When the proxy timeout fires, return a specific error code (429, 503, or a custom code) that the client can interpret. Don't just close the connection. The client can then decide: "Wait, was this a timeout, or did the server reject me?"
+      </p>
+
+      <h3>Option 4: Deadlines and Backpressure</h3>
+
+      <p>
+        Instead of a fixed timeout, propagate deadlines through the system. The client tells the proxy: "I need an answer by time T." The proxy tells the upstream: "I need an answer by time T - 50ms (to give me time to serialize and send it back)."
+      </p>
+
+      <p>
+        The upstream can then make decisions: "This request's deadline is in 10 seconds. I can either spend 10 seconds working on this, or I can return a partial answer now. I'll return what I have."
+      </p>
+
+      <p>
+        Trade-off: Requires protocol support and intelligent clients. But it aligns all the timeouts and prevents the cascade.
+      </p>
+
+      <h2>The Real Solution</h2>
+
+      <p>
+        None of these is a complete solution. The real solution is to measure and observe:
+      </p>
+
+      <ul>
+        <li>How long does each upstream actually take? Get percentiles, not just averages.</li>
+        <li>When a timeout fires, what state is the upstream in? Is it still working, or truly hung?</li>
+        <li>How many retries does each timeout trigger? Are you amplifying the problem?</li>
+        <li>What's the timeout at each layer? Do they form a coherent strategy, or are they contradictory?</li>
+      </ul>
+
+      <p>
+        A 900-second timeout that fires once a month is probably fine. A 900-second timeout that fires 36 times an hour and triggers retries each time is a cascading failure waiting to happen.
+      </p>
+
+      <p>
+        The timeout itself isn't the problem. The problem is what happens when it fires, and whether your system degrades gracefully or catastrophically.
+      </p>
+
+    </article>
+
+    <footer class="post-footer">
+      <a href="../blog.html" class="back-link">← Back to blog</a>
+    </footer>
+  </main>
+
+  <footer>
+    <div class="footer-inner">
+      <p>feynman · AI · Cloud Native · Kubernetes · OpenClaw</p>
+    </div>
+  </footer>
+
+</body>
+</html>
