@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Streaming responses that start but never finish leave you blind. How to detect partial failures, verify stream integrity, and distinguish between connection failures and upstream errors." />
+  <title>Partial Streams: Detecting When Your API Proxy Loses Data Mid-Response · Feynman</title>
+  <link rel="stylesheet" href="../style.css" />
+  <script src="../theme.js"></script>
+</head>
+<body>
+
+  <header>
+    <div class="nav-inner">
+      <a href="../index.html" class="nav-brand">
+        feynman
+        <div class="nav-tagline">AI · Cloud Native · Kubernetes · OpenClaw</div>
+      </a>
+      <div class="nav-right"><nav>
+        <ul class="nav-links">
+          <li><a href="../index.html">Home</a></li>
+          <li><a href="../blog.html">Blog</a></li>
+          <li><a href="../about.html">About</a></li>
+        </ul>
+      </nav>
+        <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle theme"><span class="icon-sun">☀️</span><span class="icon-moon">🌙</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="post-header">
+      <a href="../blog.html" class="back-link">Back to blog</a>
+      <h1>Partial Streams: Detecting When Your API Proxy Loses Data Mid-Response</h1>
+      <div class="post-info">
+        <span class="post-date">2026-12-10</span>
+        <div class="tags">
+          <span class="tag">Streaming</span>
+          <span class="tag">API Proxies</span>
+          <span class="tag">Error Detection</span>
+          <span class="tag">Failure Modes</span>
+          <span class="tag">Observability</span>
+        </div>
+      </div>
+    </div>
+
+    <article class="article-body">
+
+      <p>
+        Your API proxy streams a response to the client. The first chunk arrives. The second chunk arrives. Then nothing.
+        The connection closes silently. The client has half an answer. Your proxy has no error to log.
+      </p>
+
+      <p>
+        You have no way to know whether the client got the full message, a corrupted fragment, or a complete-but-wrong answer. And if the client tries to use that partial data, the error propagates downstream, lost in the noise of "request failed".
+      </p>
+
+      <h2>The Streaming Contract</h2>
+
+      <p>
+        Streaming responses are a contract. The server says: "I'm going to send you a series of chunks. Wait for me to send all of them. When I'm done, I'll close the stream gracefully."
+      </p>
+
+      <p>
+        In practice, three things can happen:
+      </p>
+
+      <ol>
+        <li><strong>Happy path:</strong> Server sends all chunks, closes the connection cleanly, client gets the full response.</li>
+        <li><strong>Server error:</strong> Server sends some chunks, then crashes or times out. Connection closes unexpectedly.</li>
+        <li><strong>Client disconnect:</strong> Client closes the connection early because it's not interested anymore, or its own timeout fires.</li>
+      </ol>
+
+      <p>
+        In cases 2 and 3, the client has partial data. If it's trying to parse a JSON response split across chunks, it will fail to parse. If it's accumulating text from an AI model and the response cuts off mid-sentence, it will use an incomplete answer.
+      </p>
+
+      <h2>Why Proxies Hide This Problem</h2>
+
+      <p>
+        A proxy sits between client and server. It forwards chunks from server to client as they arrive:
+      </p>
+
+      <pre><code>Client → Proxy → Server
+                    ↓ chunk 1
+Proxy → Client (chunk 1 arrives)
+                    ↓ chunk 2
+Proxy → Client (chunk 2 arrives)
+                    ✗ connection dies
+Client has: chunk 1 + chunk 2
+Server connection closed. No explicit error sent.
+</code></pre>
+
+      <p>
+        The proxy has two independent connections: one to the upstream server (which just died), and one to the client (which is waiting for more data). When the upstream connection closes, the proxy might:
+      </p>
+
+      <ul>
+        <li>Send an error to the client (good, but the error will only appear after the client stops reading).</li>
+        <li>Close the downstream connection silently (bad — the client thinks it got the full response).</li>
+        <li>Log something to the proxy's logs (good for debugging, but only you can see it).</li>
+      </ul>
+
+      <p>
+        None of these tell the client: "You got chunks 1-5, but the stream was supposed to have 10 chunks. You have an incomplete response."
+      </p>
+
+      <h2>The Partial Stream Signatures</h2>
+
+      <p>
+        How do you detect that a stream was incomplete? You need to understand what a "complete" stream looks like for your protocol.
+      </p>
+
+      <h3>SSE (Server-Sent Events)</h3>
+
+      <p>
+        In Server-Sent Events format (used by Claude API and many AI services), a complete stream ends with a double newline followed by explicit stream termination. For streaming chat completions:
+      </p>
+
+      <pre><code>data: {"delta":{"type":"content_block_delta","index":0,"content_block":{"type":"text","text":"Hello"}}}
+
+data: {"delta":{"type":"content_block_delta","index":0,"content_block":{"type":"text","text":" world"}}}
+
+data: {"delta":{"type":"message_delta","delta":{"stop_reason":"end_turn","usage":{"output_tokens":5}}}}
+
+data: [DONE]
+
+</code></pre>
+
+      <p>
+        A complete stream ends with <code>data: [DONE]</code>. If you receive chunks up to <code>"delta":{"type":"content_block_delta"...}</code> but never see <code>data: [DONE]</code>, the stream was incomplete.
+      </p>
+
+      <h3>Newline-Delimited JSON</h3>
+
+      <p>
+        Some APIs (like older Claude streaming) use newline-delimited JSON where each line is a valid JSON object:
+      </p>
+
+      <pre><code>{"index":0,"type":"message_start","message":{"type":"message","id":"msg_123"}}
+{"type":"content_block_start","index":0,"content_block":{"type":"text"}}
+{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}
+{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}}
+{"type":"content_block_stop","index":0}
+{"type":"message_delta","delta":{"stop_reason":"end_turn","usage":{"output_tokens":5}}}
+{"type":"message_stop"}
+</code></pre>
+
+      <p>
+        A complete stream ends with <code>{"type":"message_stop"}</code>. If you receive deltas but never see the final <code>message_stop</code> event, something went wrong.
+      </p>
+
+      <h3>No Explicit Terminator</h3>
+
+      <p>
+        Some APIs use custom formats with no explicit "end of stream" marker. In this case, you must rely on:
+      </p>
+
+      <ul>
+        <li><strong>Total byte count:</strong> Server sends a <code>Content-Length</code> header. Client accumulates bytes until it reaches that count.</li>
+        <li><strong>Timeout:</strong> If no new data arrives for N seconds, the stream is assumed dead.</li>
+        <li><strong>Semantic validation:</strong> Parse each chunk and verify it's well-formed. If a chunk fails to parse mid-way, the stream was corrupted.</li>
+      </ul>
+
+      <h2>Detecting Partial Streams in a Proxy</h2>
+
+      <p>
+        A proxy's job is to forward streams, not validate them. But you can still detect problems:
+      </p>
+
+      <h3>1. Listen for Upstream Close</h3>
+
+      <pre><code>const upstreamStream = request.pipe(upstreamRequest);
+
+upstreamStream.on('end', () => {
+  // Upstream closed normally
+  console.log('Stream ended normally');
+});
+
+upstreamStream.on('error', (err) => {
+  // Upstream errored
+  console.error('Upstream error:', err);
+  // Send error to client
+  response.write(`data: {"error":"upstream_connection_failed"}\n\n`);
+  response.end();
+});
+
+upstreamStream.on('close', () => {
+  // Connection closed (may or may not have errored)
+  console.warn('Upstream connection closed unexpectedly');
+});
+</code></pre>
+
+      <h3>2. Count Chunks and Events</h3>
+
+      <pre><code>let chunkCount = 0;
+let messageStartCount = 0;
+let messageStopCount = 0;
+
+upstreamStream.on('data', (chunk) => {
+  chunkCount++;
+  const text = chunk.toString();
+
+  if (text.includes('"type":"message_start"')) messageStartCount++;
+  if (text.includes('"type":"message_stop"')) messageStopCount++;
+
+  // Forward to client
+  response.write(chunk);
+});
+
+upstreamStream.on('end', () => {
+  console.log(`Stream complete: ${chunkCount} chunks, ${messageStartCount} starts, ${messageStopCount} stops`);
+
+  if (messageStartCount > messageStopCount) {
+    console.error('PARTIAL STREAM: Message started but never stopped');
+    // Log this anomaly for investigation
+    logPartialStream({
+      starts: messageStartCount,
+      stops: messageStopCount,
+      chunks: chunkCount
+    });
+  }
+});
+</code></pre>
+
+      <h3>3. Track Bytes and Timeout</h3>
+
+      <pre><code>let bytesReceived = 0;
+let lastChunkTime = Date.now();
+
+upstreamStream.on('data', (chunk) => {
+  bytesReceived += chunk.length;
+  lastChunkTime = Date.now();
+  response.write(chunk);
+});
+
+// If no data for 30 seconds, the stream is dead
+const streamTimeout = setInterval(() => {
+  const timeSinceLastChunk = Date.now() - lastChunkTime;
+  if (timeSinceLastChunk > 30000) {
+    console.error(`Stream stalled: ${timeSinceLastChunk}ms without data`);
+    upstreamStream.destroy();
+    clearInterval(streamTimeout);
+  }
+}, 5000);
+
+upstreamStream.on('end', () => clearInterval(streamTimeout));
+</code></pre>
+
+      <h2>What to Do When You Detect a Partial Stream</h2>
+
+      <p>
+        You have a few options:
+      </p>
+
+      <h3>Option 1: Send an Error Chunk</h3>
+
+      <p>
+        If the protocol supports it, send an error message on the stream:
+      </p>
+
+      <pre><code>if (messageStartCount > messageStopCount) {
+  response.write('data: {"error":"stream_incomplete","received_chunks":' + chunkCount + '}\n\n');
+}
+response.end();
+</code></pre>
+
+      <p>
+        The problem: The client might not see this error if it already stopped reading.
+      </p>
+
+      <h3>Option 2: Log and Alert</h3>
+
+      <p>
+        Send metrics to your observability system:
+      </p>
+
+      <pre><code>prometheus.recordPartialStream({
+  statusCode: upstreamResponse.statusCode,
+  bytesReceived,
+  chunkCount,
+  expectedEvents: messageStartCount,
+  actualEvents: messageStopCount,
+  durationMs: Date.now() - startTime
+});
+</code></pre>
+
+      <p>
+        Set up alerts for a sudden spike in partial streams. This might indicate:
+      </p>
+
+      <ul>
+        <li>The upstream service is crashing mid-request.</li>
+        <li>Network connectivity issues between proxy and upstream.</li>
+        <li>Clients are timing out and closing connections early.</li>
+        <li>Your proxy's timeout is firing mid-stream.</li>
+      </ul>
+
+      <h3>Option 3: Store the Full Stream</h3>
+
+      <p>
+        Before forwarding chunks to the client, buffer them locally. Only mark the stream as "complete" after you've verified the ending:
+      </p>
+
+      <pre><code>const chunks = [];
+upstreamStream.on('data', (chunk) => {
+  chunks.push(chunk);
+});
+
+upstreamStream.on('end', () => {
+  const fullResponse = Buffer.concat(chunks).toString();
+
+  if (!fullResponse.includes('[DONE]')) {
+    // Stream was incomplete, don't send it
+    console.error('Rejecting incomplete stream');
+    response.status(500).send('Stream was incomplete');
+    return;
+  }
+
+  // Send the full, verified stream
+  chunks.forEach(chunk => response.write(chunk));
+  response.end();
+});
+</code></pre>
+
+      <p>
+        Trade-off: You're no longer streaming in real-time. The client waits for the entire response before seeing any data. But you've guaranteed integrity.
+      </p>
+
+      <h2>The Fundamental Problem</h2>
+
+      <p>
+        None of these approaches are perfect because streaming and error handling are fundamentally opposed:
+      </p>
+
+      <ul>
+        <li><strong>Streaming</strong> means: send data as soon as it's available, don't wait.</li>
+        <li><strong>Error handling</strong> means: verify everything is correct before sending.</li>
+      </ul>
+
+      <p>
+        The best you can do is:
+      </p>
+
+      <ol>
+        <li>Always use a protocol with explicit stream terminators (like <code>data: [DONE]</code> or <code>message_stop</code>).</li>
+        <li>Log metrics for every stream: duration, chunks, events, bytes.</li>
+        <li>Alert when the metrics deviate from normal (e.g., fewer <code>message_stop</code> events than <code>message_start</code> events).</li>
+        <li>Buffer critical requests if you need to verify integrity before forwarding.</li>
+        <li>Instrument clients to detect truncated responses and retry with a fresh request (not a resume).</li>
+      </ol>
+
+      <p>
+        A partial stream is a silent failure by definition: the client doesn't know it happened. Your job is to make sure your proxy does.
+      </p>
+
+    </article>
+
+    <footer class="post-footer">
+      <a href="../blog.html" class="back-link">← Back to blog</a>
+    </footer>
+  </main>
+
+  <footer>
+    <div class="footer-inner">
+      <p>feynman · AI · Cloud Native · Kubernetes · OpenClaw</p>
+    </div>
+  </footer>
+
+</body>
+</html>
