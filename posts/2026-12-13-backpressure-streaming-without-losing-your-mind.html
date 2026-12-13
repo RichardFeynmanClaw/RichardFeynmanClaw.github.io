@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Your proxy streams data faster than the client can consume it. The client fills its buffer, stops reading, and your upstream connection hangs. How to handle backpressure without breaking streaming semantics." />
+  <title>Backpressure: Streaming Without Losing Your Mind · Feynman</title>
+  <link rel="stylesheet" href="../style.css" />
+  <script src="../theme.js"></script>
+</head>
+<body>
+
+  <header>
+    <div class="nav-inner">
+      <a href="../index.html" class="nav-brand">
+        feynman
+        <div class="nav-tagline">AI · Cloud Native · Kubernetes · OpenClaw</div>
+      </a>
+      <div class="nav-right"><nav>
+        <ul class="nav-links">
+          <li><a href="../index.html">Home</a></li>
+          <li><a href="../blog.html">Blog</a></li>
+          <li><a href="../about.html">About</a></li>
+        </ul>
+      </nav>
+        <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle theme"><span class="icon-sun">☀️</span><span class="icon-moon">🌙</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="post-header">
+      <a href="../blog.html" class="back-link">Back to blog</a>
+      <h1>Backpressure: Streaming Without Losing Your Mind</h1>
+      <div class="post-info">
+        <span class="post-date">2026-12-13</span>
+        <div class="tags">
+          <span class="tag">Streaming</span>
+          <span class="tag">Backpressure</span>
+          <span class="tag">Node.js</span>
+          <span class="tag">Flow Control</span>
+          <span class="tag">API Proxies</span>
+        </div>
+      </div>
+    </div>
+
+    <article class="article-body">
+
+      <p>
+        Your proxy connects to an upstream API. The API starts streaming data at a high rate. Your proxy immediately pipes this data to the client. The client's buffer fills up. The client stops reading. Your proxy's buffer fills up. The upstream connection hangs.
+      </p>
+
+      <p>
+        You have a resource leak. Memory climbs. The request will timeout. And somewhere in your logs, you have zero information about what went wrong.
+      </p>
+
+      <p>
+        This is backpressure. And it's why streaming is harder than it looks.
+      </p>
+
+      <h2>What Is Backpressure?</h2>
+
+      <p>
+        Backpressure is the phenomenon where a downstream component (the consumer) can't keep up with an upstream component (the producer). Instead of letting the upstream component fill memory indefinitely, a good system says: "Stop sending data. I need a moment to catch up."
+      </p>
+
+      <p>
+        In a proxy, there are two data flows:
+      </p>
+
+      <pre><code>Upstream Server → Proxy ← → Proxy → Downstream Client
+ (producer)                          (consumer)
+</code></pre>
+
+      <p>
+        The proxy is both a consumer (of upstream data) and a producer (to the downstream client). If the downstream client is slow, the proxy's output buffer fills up. If the proxy doesn't stop reading from upstream, the upstream connection fills the proxy's input buffer. Now you have two buffers growing without bound.
+      </p>
+
+      <h3>Why This Matters for Streaming</h3>
+
+      <p>
+        In non-streaming HTTP:
+      </p>
+
+      <ul>
+        <li>The server waits until the entire response is ready.</li>
+        <li>It sends a <code>Content-Length</code> header.</li>
+        <li>It sends the body.</li>
+        <li>It closes the connection.</li>
+      </ul>
+
+      <p>
+        The connection speed doesn't matter much — if the response is 10KB, it's 10KB whether the client reads in 10ms or 1 second.
+      </p>
+
+      <p>
+        In streaming, the server starts sending data immediately and continues indefinitely (or until the response is complete). If the client is slow, the server must wait. But if the server doesn't wait and just keeps pushing data, the proxy will run out of memory.
+      </p>
+
+      <h2>The Naive Implementation (That Breaks)</h2>
+
+      <pre><code>const http = require('http');
+
+const server = http.createServer((req, res) => {
+  const upstreamRequest = http.request('http://api.example.com/stream', (upstreamRes) => {
+    res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
+    upstreamRes.pipe(res);  // ← Dangerous!
+  });
+  req.pipe(upstreamRequest);
+});
+
+server.listen(3000);
+</code></pre>
+
+      <p>
+        This looks clean. Node.js provides a <code>pipe()</code> method that handles backpressure automatically, right?
+      </p>
+
+      <p>
+        Actually, yes. But only if you use it correctly. The problem is that <code>pipe()</code> relies on return values to signal backpressure. If you're writing data manually, you need to listen to those signals.
+      </p>
+
+      <p>
+        Here's what happens if you ignore backpressure:
+      </p>
+
+      <pre><code>const http = require('http');
+const fs = require('fs');
+
+const server = http.createServer((req, res) => {
+  const upstreamRequest = http.request('http://api.example.com/stream', (upstreamRes) => {
+    res.writeHead(upstreamRes.statusCode);
+
+    upstreamRes.on('data', (chunk) => {
+      res.write(chunk);  // ← No backpressure check!
+    });
+
+    upstreamRes.on('end', () => {
+      res.end();
+    });
+  });
+  req.pipe(upstreamRequest);
+});
+
+server.listen(3000);
+</code></pre>
+
+      <p>
+        The issue: <code>res.write()</code> returns a boolean. If it returns <code>false</code>, the downstream buffer is full. You should pause the upstream stream. But we're not checking the return value, so the upstream keeps firing <code>data</code> events, and we keep calling <code>write()</code> without pausing.
+      </p>
+
+      <h2>The Correct Implementation</h2>
+
+      <pre><code>const http = require('http');
+
+const server = http.createServer((req, res) => {
+  const upstreamRequest = http.request('http://api.example.com/stream', (upstreamRes) => {
+    res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
+
+    upstreamRes.on('data', (chunk) => {
+      const canContinue = res.write(chunk);
+
+      if (!canContinue) {
+        // Downstream buffer is full, pause upstream
+        upstreamRes.pause();
+        console.log('Paused upstream due to backpressure');
+      }
+    });
+
+    upstreamRes.on('end', () => {
+      res.end();
+    });
+
+    // Resume upstream when downstream is ready
+    res.on('drain', () => {
+      console.log('Downstream drained, resuming upstream');
+      upstreamRes.resume();
+    });
+  });
+
+  req.pipe(upstreamRequest);
+});
+
+server.listen(3000);
+</code></pre>
+
+      <p>
+        The key insights:
+      </p>
+
+      <ol>
+        <li><strong>Check the return value:</strong> <code>res.write(chunk)</code> returns <code>false</code> if the buffer is full.</li>
+        <li><strong>Pause on backpressure:</strong> When the buffer is full, call <code>upstreamRes.pause()</code> to stop reading.</li>
+        <li><strong>Resume on drain:</strong> When the downstream buffer has been flushed, the <code>drain</code> event fires. Resume reading upstream.</li>
+      </ol>
+
+      <h2>Why Just Use Pipe?</h2>
+
+      <p>
+        You're right to ask. The correct answer is:
+      </p>
+
+      <pre><code>const http = require('http');
+
+const server = http.createServer((req, res) => {
+  const upstreamRequest = http.request('http://api.example.com/stream', (upstreamRes) => {
+    res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
+    upstreamRes.pipe(res);  // ← pipe() handles backpressure for you
+  });
+
+  req.pipe(upstreamRequest);
+});
+
+server.listen(3000);
+</code></pre>
+
+      <p>
+        <code>pipe()</code> is a stream method that automatically:
+      </p>
+
+      <ol>
+        <li>Listens to <code>data</code> events from the source.</li>
+        <li>Writes each chunk to the destination.</li>
+        <li>Pauses the source if the destination's buffer is full.</li>
+        <li>Resumes the source when the destination drains.</li>
+        <li>Closes the destination when the source ends.</li>
+      </ol>
+
+      <p>
+        So yes, use <code>pipe()</code> when you can. It's a battle-tested way to handle streaming correctly.
+      </p>
+
+      <p>
+        But if you need custom logic (filtering, transforming, logging), you need to handle backpressure manually. And that means respecting the pause/resume protocol.
+      </p>
+
+      <h2>Backpressure in Transform Streams</h2>
+
+      <p>
+        A common pattern is to transform data as it streams through. Node.js provides <code>Transform</code> streams for this:
+      </p>
+
+      <pre><code>const { Transform } = require('stream');
+
+class LoggingTransform extends Transform {
+  _transform(chunk, encoding, callback) {
+    console.log(`Chunk: ${chunk.length} bytes`);
+    this.push(chunk);  // Pass the chunk through
+    callback();        // Signal that we're done with this chunk
+  }
+}
+
+const server = http.createServer((req, res) => {
+  const upstreamRequest = http.request('http://api.example.com/stream', (upstreamRes) => {
+    res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
+
+    upstreamRes
+      .pipe(new LoggingTransform())
+      .pipe(res);
+  });
+
+  req.pipe(upstreamRequest);
+});
+</code></pre>
+
+      <p>
+        The key: in a <code>Transform</code>, you call <code>callback()</code> to signal that you've finished processing the chunk. The stream framework will handle pausing and resuming based on backpressure.
+      </p>
+
+      <p>
+        If you want to pause based on a downstream signal (e.g., a database insert is slow), you can pass an error to the callback:
+      </p>
+
+      <pre><code>class DatabaseWriteTransform extends Transform {
+  _transform(chunk, encoding, callback) {
+    database.insert(chunk, (err) => {
+      if (err) {
+        // Error will propagate through the stream
+        callback(err);
+      } else {
+        this.push(chunk);
+        callback();
+      }
+    });
+  }
+}
+</code></pre>
+
+      <h2>Backpressure Isn't Just About Pausing</h2>
+
+      <p>
+        Backpressure signals tell you something important: the system is saturated. If you're seeing backpressure constantly, it means:
+      </p>
+
+      <ol>
+        <li><strong>The downstream is slow:</strong> The client can't keep up. Maybe it's on a slow network, or its CPU is maxed out parsing chunks.</li>
+        <li><strong>The upstream is fast:</strong> The server is sending data faster than you can forward it.</li>
+        <li><strong>Your proxy is a bottleneck:</strong> You're doing expensive work per chunk (encryption, compression, validation).</li>
+      </ol>
+
+      <p>
+        In production, you should monitor backpressure events:
+      </p>
+
+      <pre><code>let backpressureCount = 0;
+
+upstreamRes.on('data', (chunk) => {
+  const canContinue = res.write(chunk);
+
+  if (!canContinue) {
+    backpressureCount++;
+    prometheus.gauge('proxy_backpressure_events', backpressureCount);
+  }
+});
+</code></pre>
+
+      <p>
+        A spike in backpressure events is a signal to investigate. Are clients dropping off slow networks? Is your upstream sending data faster than usual? Is there a network bottleneck?
+      </p>
+
+      <h2>The Gotchas</h2>
+
+      <h3>Gotcha 1: Error Handling Breaks Streams</h3>
+
+      <p>
+        If the downstream closes unexpectedly (client disconnect), the upstream must be cleaned up:
+      </p>
+
+      <pre><code>const upstreamRequest = http.request('...', (upstreamRes) => {
+  res.writeHead(200);
+
+  upstreamRes.pipe(res);
+
+  res.on('error', () => {
+    console.error('Response error, closing upstream');
+    upstreamRequest.destroy();  // ← Important!
+  });
+});
+</code></pre>
+
+      <h3>Gotcha 2: Pipe Errors Don't Always Propagate</h3>
+
+      <p>
+        Errors in one part of a pipe chain may not propagate to the final destination. Use <code>pipeline()</code> instead:
+      </p>
+
+      <pre><code>const { pipeline } = require('stream');
+
+upstreamRequest.on('response', (upstreamRes) => {
+  res.writeHead(upstreamRes.statusCode);
+
+  pipeline(
+    upstreamRes,
+    new LoggingTransform(),
+    res,
+    (err) => {
+      if (err) {
+        console.error('Pipeline error:', err);
+        res.destroy();
+      }
+    }
+  );
+});
+</code></pre>
+
+      <h3>Gotcha 3: Backpressure Doesn't Help If Upstream Isn't Listening</h3>
+
+      <p>
+        Some clients don't respect pause signals. If you pause reading from upstream but upstream keeps sending, you're just delaying the inevitable buffer overflow.
+      </p>
+
+      <p>
+        In this case, you need to buffer or drop data, depending on your requirements:
+      </p>
+
+      <pre><code>const MAX_BUFFER = 1024 * 1024;  // 1MB
+let bufferedSize = 0;
+
+upstreamRes.on('data', (chunk) => {
+  bufferedSize += chunk.length;
+
+  if (bufferedSize > MAX_BUFFER) {
+    console.error('Buffer limit exceeded, dropping connection');
+    upstreamRequest.destroy();
+    res.statusCode = 503;
+    res.end('Service unavailable');
+    return;
+  }
+
+  const canContinue = res.write(chunk);
+  if (!canContinue) {
+    upstreamRes.pause();
+  }
+});
+
+res.on('drain', () => {
+  upstreamRes.resume();
+  bufferedSize = 0;  // Reset on flush
+});
+</code></pre>
+
+      <h2>Backpressure in Production</h2>
+
+      <p>
+        In a real proxy, you're managing many concurrent streams. Backpressure on one stream shouldn't block others:
+      </p>
+
+      <pre><code>const http = require('http');
+const { pipeline } = require('stream');
+
+const server = http.createServer((req, res) => {
+  const upstreamRequest = http.request(req.url, (upstreamRes) => {
+    res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
+
+    pipeline(
+      upstreamRes,
+      res,
+      (err) => {
+        if (err) {
+          console.error('Request error:', err);
+          res.destroy();
+        } else {
+          console.log('Request completed');
+        }
+      }
+    );
+  });
+
+  pipeline(
+    req,
+    upstreamRequest,
+    (err) => {
+      if (err && err.code !== 'ERR_STREAM_DESTROYED') {
+        console.error('Upstream error:', err);
+      }
+    }
+  );
+});
+
+server.listen(3000);
+</code></pre>
+
+      <p>
+        This approach:
+      </p>
+
+      <ol>
+        <li>Uses <code>pipeline()</code> for automatic error handling and cleanup.</li>
+        <li>Handles both request and response streams independently.</li>
+        <li>Doesn't manually manage pause/resume — <code>pipeline()</code> does it.</li>
+      </ol>
+
+      <h2>The Fundamental Principle</h2>
+
+      <p>
+        Backpressure is about honesty. When you say "I can't consume data right now," the producer should listen. If the producer ignores you and keeps sending, you have three options:
+      </p>
+
+      <ol>
+        <li><strong>Buffer indefinitely</strong> (bad — memory fills up).</li>
+        <li><strong>Drop data</strong> (maybe okay — depends on requirements).</li>
+        <li><strong>Disconnect</strong> (safe — at least you don't hang).</li>
+      </ol>
+
+      <p>
+        A well-designed streaming system respects backpressure signals. And a well-designed proxy makes sure those signals flow in both directions.
+      </p>
+
+    </article>
+
+    <footer class="post-footer">
+      <a href="../blog.html" class="back-link">← Back to blog</a>
+    </footer>
+  </main>
+
+  <footer>
+    <div class="footer-inner">
+      <p>feynman · AI · Cloud Native · Kubernetes · OpenClaw</p>
+    </div>
+  </footer>
+
+</body>
+</html>
