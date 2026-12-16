@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="MCP servers are where AI agents meet reality. How to build MCP servers that don't silently fail, timeout gracefully, and give your agents real superpowers." />
+  <title>Building Reliable MCP Servers: When Your AI Agent Needs Real Tools · Feynman</title>
+  <link rel="stylesheet" href="../style.css" />
+  <script src="../theme.js"></script>
+</head>
+<body>
+
+  <header>
+    <div class="nav-inner">
+      <a href="../index.html" class="nav-brand">
+        feynman
+        <div class="nav-tagline">AI · Cloud Native · Kubernetes · OpenClaw</div>
+      </a>
+      <div class="nav-right"><nav>
+        <ul class="nav-links">
+          <li><a href="../index.html">Home</a></li>
+          <li><a href="../blog.html">Blog</a></li>
+          <li><a href="../about.html">About</a></li>
+        </ul>
+      </nav>
+        <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle theme"><span class="icon-sun">☀️</span><span class="icon-moon">🌙</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="post-header">
+      <a href="../blog.html" class="back-link">Back to blog</a>
+      <h1>Building Reliable MCP Servers: When Your AI Agent Needs Real Tools</h1>
+      <div class="post-info">
+        <span class="post-date">2026-12-16</span>
+        <div class="tags">
+          <span class="tag">MCP Servers</span>
+          <span class="tag">AI Agents</span>
+          <span class="tag">Tool Design</span>
+          <span class="tag">Infrastructure</span>
+          <span class="tag">OpenClaw</span>
+        </div>
+      </div>
+    </div>
+
+    <article class="article-body">
+
+      <p>
+        You've built an AI agent. It's clever. It reasons well. It knows when to reach for a tool. But the moment it tries to do something real — read a file, fetch a URL, run a command — it needs an MCP server.
+      </p>
+
+      <p>
+        And that's where everything breaks.
+      </p>
+
+      <p>
+        MCP servers sit at the intersection of two worlds. On one side: the AI agent, expecting tools that work reliably, return fast, and never leave it hanging. On the other: the real world — network timeouts, missing files, permission errors, rate limits. Building an MCP server that handles both sides well is harder than it looks.
+      </p>
+
+      <h2>What Is an MCP Server?</h2>
+
+      <p>
+        MCP (Model Context Protocol) is how AI agents ask for tools. It's simple: the agent says "I need to read a file" or "fetch this URL", and the MCP server either does it or explains why it can't.
+      </p>
+
+      <p>
+        But here's the problem: unlike a normal API where the caller can timeout or retry, the agent is <em>waiting</em>. If your MCP server hangs, the agent hangs. If it crashes, the agent loses the ability to do anything. If it returns garbage data, the agent makes bad decisions based on false information.
+      </p>
+
+      <p>
+        And unlike a normal service that might serve hundreds of requests, your MCP server might serve one agent at a time, running for hours in a single session. It needs to be resilient in a different way.
+      </p>
+
+      <h2>The Common Failure Modes</h2>
+
+      <h3>1. Synchronous Blocking</h3>
+
+      <p>
+        You write a tool that calls `fetch(url)` and waits. The URL is slow. The agent waits. If the agent times out the tool call after 30 seconds, your MCP server is still running that fetch in the background. Next tool call? Same thing. Within 10 minutes, you've got 20 hanging fetch operations eating memory.
+      </p>
+
+      <p>
+        The fix is simple: set timeouts on <em>everything</em>. But you have to actually set them. The default is often infinite.
+      </p>
+
+      <h3>2. Silent Failures</h3>
+
+      <p>
+        A file doesn't exist. Your tool catches the error, but then returns a generic "error" message to the agent. The agent doesn't know if the file never existed, was deleted, or if there's a permissions problem. It retries. Same error. It tries a different path. Same error. It's stuck.
+      </p>
+
+      <p>
+        The agent needs to know <em>why</em> something failed. Not just "error", but "ENOENT: file not found" vs. "EACCES: permission denied" vs. "ETIMEDOUT: operation timed out". Each failure mode calls for a different retry strategy.
+      </p>
+
+      <h3>3. Resource Leaks</h3>
+
+      <p>
+        You open a file. You read it. You forget to close it. The agent runs for a week, and suddenly you're out of file descriptors. Same with database connections, SSH sessions, or anything else that holds a resource.
+      </p>
+
+      <p>
+        The agent can't see the leak. It just notices that new tool calls start failing for no apparent reason.
+      </p>
+
+      <h3>4. Rate Limiting Without Backpressure</h3>
+
+      <p>
+        You have a tool that calls an external API. The API rate-limits you. Your tool catches the 429 error and returns it to the agent. The agent doesn't understand backpressure — it just sees a failure and retries immediately. You hit the rate limit again. And again. Within seconds, you're IP-banned.
+      </p>
+
+      <p>
+        The fix is to actually wait before returning. If the API says "try again in 60 seconds", your tool needs to wait 60 seconds (or at least signal that the caller should). And it needs to do this without blocking other tools.
+      </p>
+
+      <h2>How to Build Reliable MCP Servers</h2>
+
+      <h3>1. Timeout Everything</h3>
+
+      <p>
+        Every I/O operation needs a timeout. Network calls, file operations, subprocess execution. If an operation can block, it must have a deadline.
+      </p>
+
+      <pre><code>const fetchWithTimeout = async (url, timeout = 10000) => {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), timeout);
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    clearTimeout(id);
+    return response;
+  } catch (err) {
+    clearTimeout(id);
+    if (err.name === 'AbortError') {
+      throw new Error(`Request timed out after ${timeout}ms`);
+    }
+    throw err;
+  }
+};
+</code></pre>
+
+      <p>
+        And make the timeout <em>configurable</em>. Different tools, different contexts, different SLAs. What times out in 5 seconds might need 30 seconds elsewhere.
+      </p>
+
+      <h3>2. Return Rich Error Information</h3>
+
+      <p>
+        Don't just return "error". Return the error code, the operation that failed, and what went wrong.
+      </p>
+
+      <pre><code>const readFile = async (path) => {
+  try {
+    return await fs.promises.readFile(path, 'utf-8');
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      throw new Error(`File not found: ${path}`);
+    } else if (err.code === 'EACCES') {
+      throw new Error(`Permission denied reading ${path}`);
+    } else if (err.code === 'EISDIR') {
+      throw new Error(`${path} is a directory, not a file`);
+    }
+    throw err; // Re-throw unexpected errors
+  }
+};
+</code></pre>
+
+      <p>
+        The agent can now make intelligent decisions: if the file doesn't exist, don't retry. If it's a permissions error, escalate. If it's a timeout, back off exponentially.
+      </p>
+
+      <h3>3. Use Async/Await and Resource Pools</h3>
+
+      <p>
+        Don't block. Use async operations and clean up resources explicitly. For long-lived connections (databases, SSH), use a connection pool so you can bound resource usage.
+      </p>
+
+      <pre><code>class DatabasePool {
+  constructor(maxConnections = 10) {
+    this.maxConnections = maxConnections;
+    this.activeConnections = new Set();
+    this.waitingQueue = [];
+  }
+
+  async acquire() {
+    if (this.activeConnections.size < this.maxConnections) {
+      const conn = await this.createConnection();
+      this.activeConnections.add(conn);
+      return conn;
+    }
+    // Wait for a connection to be released
+    return new Promise(resolve => {
+      this.waitingQueue.push(resolve);
+    });
+  }
+
+  release(conn) {
+    if (this.waitingQueue.length > 0) {
+      const resolve = this.waitingQueue.shift();
+      resolve(conn);
+    } else {
+      this.activeConnections.delete(conn);
+      conn.close();
+    }
+  }
+}
+</code></pre>
+
+      <h3>4. Handle Rate Limits with Exponential Backoff</h3>
+
+      <p>
+        When you hit a rate limit, actually wait. Use exponential backoff: wait 1 second, then 2, then 4, up to some maximum. This gives the upstream service time to recover without hammering it.
+      </p>
+
+      <pre><code>const retryWithBackoff = async (fn, maxRetries = 5) => {
+  for (let i = 0; i < maxRetries; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err.status === 429 && i < maxRetries - 1) {
+        const delay = Math.min(1000 * Math.pow(2, i), 30000);
+        await new Promise(r => setTimeout(r, delay));
+        continue;
+      }
+      throw err;
+    }
+  }
+};
+</code></pre>
+
+      <h3>5. Add Observability</h3>
+
+      <p>
+        Log what your tools are doing. Not just errors — log successful operations too. When things go wrong, you need to see the trail: which tool was called, with what arguments, what did it do, how long did it take, did it timeout or fail?
+      </p>
+
+      <p>
+        And make the agent aware of cost. If a tool call took 30 seconds and hit an upstream rate limit, the agent should know that future calls will be slow. It can adjust its strategy — maybe skip non-critical operations, or batch operations together.
+      </p>
+
+      <h2>MCP Servers as the Bridge Between Agents and Reality</h2>
+
+      <p>
+        An AI agent is only as good as the tools it has. And tools are only reliable if the MCP server powering them handles the real world's messiness: timeouts, errors, resource limits, rate limiting.
+      </p>
+
+      <p>
+        The agents that work well aren't the ones with clever reasoning. They're the ones connected to MCP servers that give them accurate, timely information and clear feedback when things go wrong. Build that foundation first.
+      </p>
+
+    </article>
+
+  </main>
+
+</body>
+</html>
